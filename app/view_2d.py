@@ -3,7 +3,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QToolBar, QPushButton, QLabel,
 )
 from PyQt6.QtGui import QPixmap, QImage, QWheelEvent, QMouseEvent, QTransform, QPainter
-from PyQt6.QtCore import Qt, QPoint
+from PyQt6.QtCore import Qt, QPoint, pyqtSignal
 
 from PIL import Image
 import numpy as np
@@ -65,9 +65,13 @@ class PCBGraphicsView(QGraphicsView):
 
 
 class Viewer2D(QWidget):
+    # "all" | "top" | "bottom" — which side of the board to show
+    side_changed = pyqtSignal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._image: Image.Image | None = None
+        self._side = "all"
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -91,6 +95,24 @@ class Viewer2D(QWidget):
         toolbar.addWidget(self._lbl_zoom)
         toolbar.addWidget(btn_zoom_in)
         toolbar.addSeparator()
+
+        # Side selector: All layers / Top side / Bottom side (mirrored)
+        toolbar.addWidget(QLabel("  View: "))
+        self._side_btns = {}
+        for label, side, tip in (
+            ("All", "all", "All layers, seen from the top"),
+            ("Top", "top", "Top-side layers, seen from the top"),
+            ("Bottom", "bottom", "Bottom-side layers, seen from below (mirrored)"),
+        ):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setToolTip(tip)
+            b.setFixedHeight(24)
+            b.clicked.connect(lambda _, s=side: self.set_side(s))
+            toolbar.addWidget(b)
+            self._side_btns[side] = b
+        self._side_btns["all"].setChecked(True)
+        toolbar.addSeparator()
         toolbar.addWidget(self._lbl_size)
 
         self._view = PCBGraphicsView()
@@ -110,6 +132,16 @@ class Viewer2D(QWidget):
         if board_size_mm:
             w, h = board_size_mm
             self._lbl_size.setText(f"  {w:.1f} × {h:.1f} mm")
+
+    def side(self) -> str:
+        return self._side
+
+    def set_side(self, side: str):
+        for s, b in self._side_btns.items():
+            b.setChecked(s == side)
+        if side != self._side:
+            self._side = side
+            self.side_changed.emit(side)
 
     def _fit(self):
         self._view.fit_view()

@@ -241,10 +241,16 @@ class Viewer3D(QWidget):
         tb.addWidget(self._spread_lbl)
         tb.addSeparator()
 
-        for label, mode in [("Top", "top"), ("Iso", "iso"), ("Side", "side")]:
+        for label, mode, width, tip in [
+            ("Top",    "top",    38, "Look straight down at the top side"),
+            ("Bottom", "bottom", 56, "Look straight up at the bottom side"),
+            ("Iso",    "iso",    38, "Isometric view"),
+            ("Side",   "side",   38, "Side view"),
+        ]:
             b = QPushButton(label)
             b.setFixedHeight(24)
-            b.setFixedWidth(38)
+            b.setFixedWidth(width)
+            b.setToolTip(tip)
             b.clicked.connect(lambda _, m=mode: self._set_camera(m))
             tb.addWidget(b)
 
@@ -483,6 +489,8 @@ class Viewer3D(QWidget):
         if not self._plotter:
             return
         {"top": self._plotter.view_xy,
+         # From below, Y still up → left/right mirrored, as when flipping a board
+         "bottom": lambda: self._plotter.view_xy(negative=True),
          "iso": self._plotter.view_isometric,
          "side": self._plotter.view_xz}[mode]()
         self._plotter.render()
