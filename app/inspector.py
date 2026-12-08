@@ -5,7 +5,7 @@ from typing import Dict, Optional
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
-    QSlider, QSpinBox, QCheckBox, QButtonGroup, QStackedWidget, QScrollArea,
+    QSlider, QCheckBox, QButtonGroup, QStackedWidget, QScrollArea,
     QSizePolicy, QFrame, QListWidget, QListWidgetItem, QComboBox, QCompleter,
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QEvent, QTimer
@@ -650,38 +650,69 @@ class Inspector(QWidget):
             val.setText(f"{int(round(v))}°")
 
     # ── render ──────────────────────────────
+    # Resolution choices: (dpi, short note shown in the tooltip)
+    DPI_OPTIONS = (
+        (150,  "Draft — fastest, for a quick look"),
+        (300,  "Standard — quicker, fine on screen"),
+        (450,  "Fine — small parts and text stay crisp"),
+        (600,  "High — the default; crisp for close-up inspection"),
+        (900,  "Very high — fine-pitch detail"),
+        (1200, "Maximum — sharpest, slowest, most memory"),
+    )
+
     def _build_render(self, dpi: int):
         s = Section("Render")
-        self._dpi = QSpinBox()
-        self._dpi.setRange(72, 1200)
-        self._dpi.setSingleStep(50)
-        self._dpi.setValue(dpi)
-        self._dpi.setSuffix(" dpi")
-        s.body.addLayout(_field_row("Resolution", self._dpi))
-
-        presets = QWidget()
-        pr = QHBoxLayout(presets)
-        pr.setContentsMargins(0, 0, 0, 0)
-        pr.setSpacing(4)
-        for v in (300, 600, 1200):
+        self._dpi_value = dpi
+        grid_box = QFrame()
+        grid_box.setObjectName("segmented")
+        grid = QGridLayout(grid_box)
+        grid.setContentsMargins(2, 2, 2, 2)
+        grid.setSpacing(2)
+        self._dpi_group = QButtonGroup(self)
+        self._dpi_group.setExclusive(True)
+        self._dpi_buttons: Dict[int, QPushButton] = {}
+        for n, (v, note) in enumerate(self.DPI_OPTIONS):
             b = QPushButton(str(v))
-            b.setObjectName("small")
-            b.setToolTip(f"Set {v} dpi")
-            b.clicked.connect(lambda _, x=v: self._dpi.setValue(x))
-            pr.addWidget(b)
-        s.body.addLayout(_field_row("", presets))
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(f"{v} dpi — {note}. Click to render at this resolution.")
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.clicked.connect(lambda _, x=v: self._on_dpi_clicked(x))
+            self._dpi_group.addButton(b)
+            grid.addWidget(b, n // 3, n % 3)
+            self._dpi_buttons[v] = b
+        s.body.addLayout(_field_row("Resolution", grid_box))
+        self._sync_dpi_buttons()
 
-        b = QPushButton("Re-render")
-        b.setToolTip("Rasterise every layer again at this resolution")
-        b.clicked.connect(lambda: self.rerender_requested.emit(self._dpi.value()))
-        s.body.addWidget(b)
-        hint = _label("Higher resolution is sharper but slower and uses more memory.", "hint")
+        hint = _label("Resolution in dots per inch; click to render at it. Higher is "
+                      "sharper but slower and uses more memory.", "hint")
         hint.setWordWrap(True)
         s.body.addWidget(hint)
         self._col.addWidget(s)
 
+    def _sync_dpi_buttons(self):
+        b = self._dpi_buttons.get(self._dpi_value)
+        if b is not None:
+            b.setChecked(True)
+        else:                         # a value not in the list: nothing highlighted
+            self._dpi_group.setExclusive(False)
+            for x in self._dpi_buttons.values():
+                x.setChecked(False)
+            self._dpi_group.setExclusive(True)
+
+    def _on_dpi_clicked(self, v: int):
+        if v == self._dpi_value:
+            return
+        self._dpi_value = v
+        self.rerender_requested.emit(v)     # window renders now (or on next open)
+
+    def set_dpi(self, v: int):
+        """Reflect the resolution actually in use."""
+        self._dpi_value = v
+        self._sync_dpi_buttons()
+
     def dpi(self) -> int:
-        return self._dpi.value()
+        return self._dpi_value
 
     # ── navigation help ─────────────────────
     def _build_help(self):
