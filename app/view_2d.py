@@ -2,7 +2,7 @@ from PyQt6.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
     QWidget, QVBoxLayout, QHBoxLayout, QToolBar, QPushButton, QLabel,
 )
-from PyQt6.QtGui import QPixmap, QImage, QWheelEvent, QMouseEvent, QTransform
+from PyQt6.QtGui import QPixmap, QImage, QWheelEvent, QMouseEvent, QTransform, QPainter
 from PyQt6.QtCore import Qt, QPoint
 
 from PIL import Image
@@ -23,12 +23,17 @@ class PCBGraphicsView(QGraphicsView):
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self._pixmap_item = QGraphicsPixmapItem()
+        # Smooth (bilinear) scaling instead of nearest-neighbour, so edges stay
+        # clean when the render is fitted to the window or zoomed.
+        self._pixmap_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self._scene.addItem(self._pixmap_item)
 
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setRenderHint(self.renderHints())
+        self.setRenderHints(
+            QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
+        )
         self.setBackgroundBrush(Qt.GlobalColor.black)
         self._zoom = 1.0
 

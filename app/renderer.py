@@ -42,6 +42,35 @@ def render_layer(info: LayerInfo, dpi: int = 300) -> Optional[RenderedLayer]:
     if info.layer_type == LayerType.DRILL:
         return None  # Excellon not yet supported in rasterizer path
 
+    # pygerber 2.4 draws nothing for aperture-macro flashes (KiCad RoundRect
+    # pads etc.); render from a copy with those flashes expanded to regions.
+    source_path, tmp_path = info.path, None
+    try:
+        from .gerber_fix import expand_macro_flashes
+        with open(info.path, "r", errors="ignore") as f:
+            fixed = expand_macro_flashes(f.read())
+        if fixed is not None:
+            import os, tempfile
+            fd, tmp_path = tempfile.mkstemp(suffix=os.path.splitext(info.path)[1],
+                                            prefix="gv_fixed_")
+            with os.fdopen(fd, "w") as f:
+                f.write(fixed)
+            source_path = tmp_path
+    except Exception as e:
+        log.warning("Macro expansion skipped for %s: %s", info.filename, e)
+
+    try:
+        return _render_source(info, source_path, dpi)
+    finally:
+        if tmp_path:
+            import os
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _render_source(info: LayerInfo, source_path: str, dpi: int) -> Optional[RenderedLayer]:
     try:
         import warnings
         with warnings.catch_warnings():
@@ -55,7 +84,7 @@ def render_layer(info: LayerInfo, dpi: int = 300) -> Optional[RenderedLayer]:
 
             scheme = _make_color_scheme(info.layer_type)
             params = Rasterized2DLayerParams(
-                source_path=info.path,
+                source_path=source_path,
                 colors=scheme,
                 dpi=dpi,
             )

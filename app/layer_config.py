@@ -149,10 +149,30 @@ BOTTOM_LAYER_TYPES = {
 }
 
 
+def _is_profile_gerber(path: str) -> bool:
+    """True if the file declares itself the board profile (Gerber X2
+    `%TF.FileFunction,Profile` / KiCad `G04 #@! TF.FileFunction,Profile`)
+    or carries KiCad's Edge_Cuts layer name."""
+    import os
+    if "EDGE_CUTS" in os.path.basename(path).upper().replace("-", "_").replace(".", "_"):
+        return True
+    try:
+        with open(path, "r", errors="ignore") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    return "FileFunction,Profile" in head
+
+
 def classify_file(path: str) -> LayerType:
     import os
     ext = os.path.splitext(path)[1].upper()
-    return EXTENSION_MAP.get(ext, LayerType.UNKNOWN)
+    layer_type = EXTENSION_MAP.get(ext, LayerType.UNKNOWN)
+    # Mechanical-extension files (KiCad Edge_Cuts is exported as .gm1) may
+    # really be the board outline.
+    if layer_type in (LayerType.MECHANICAL, LayerType.UNKNOWN) and _is_profile_gerber(path):
+        return LayerType.BOARD_OUTLINE
+    return layer_type
 
 
 def is_renderable(path: str) -> bool:
