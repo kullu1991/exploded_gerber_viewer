@@ -70,6 +70,12 @@ QPushButton#primary:hover {{ background: {ACCENT_HI}; border-color: {ACCENT_HI};
 QPushButton#danger:enabled {{ color: {DANGER}; }}
 QPushButton#danger:enabled:hover {{ border-color: {DANGER}; }}
 QPushButton#small {{ padding: 2px 8px; font-size: 8pt; }}
+QToolButton#flatIcon {{
+    background: transparent; border: 1px solid transparent; border-radius: 5px;
+    padding: 3px; min-width: 22px; min-height: 22px;
+}}
+QToolButton#flatIcon:hover {{ background: {BG_HOVER}; border-color: {BORDER}; }}
+QToolButton#flatIcon:pressed {{ background: {BG_RAISED}; }}
 QPushButton#icon {{ padding: 2px; min-width: 26px; max-width: 26px; font-size: 11pt; }}
 
 /* segmented control */
