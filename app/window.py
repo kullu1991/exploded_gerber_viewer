@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
     QGroupBox, QSpinBox, QStatusBar, QScrollArea, QMessageBox,
     QProgressBar,
 )
-from PyQt6.QtGui import QDragEnterEvent, QDropEvent
+from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QShortcut, QKeySequence
 from PyQt6.QtCore import Qt, QThread, QObject, pyqtSignal
 
 import numpy as np
@@ -27,6 +27,8 @@ from .view_2d import Viewer2D
 from .view_3d import Viewer3D, _layer_z  # _layer_z used by ThreeDWorker
 from .drill_parser import parse_drill_files, parse_drr, DrillHole
 from .board_shape import build_board_shape
+from .inspector import Inspector
+from . import theme
 
 
 # ──────────────────────────────────────────────
@@ -142,23 +144,27 @@ class LayerRow(QWidget):
         self._info = info
         self._color_hex = LAYER_DISPLAY_COLOR.get(info.layer_type, "#888888")
 
+        self.setObjectName("layerRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setToolTip(info.filename)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(6)
+        layout.setContentsMargins(6, 3, 8, 3)
+        layout.setSpacing(8)
 
         # Clickable color swatch — opens QColorDialog
         self._swatch = QPushButton()
-        self._swatch.setFixedSize(16, 16)
+        self._swatch.setFixedSize(14, 14)
+        self._swatch.setCursor(Qt.CursorShape.PointingHandCursor)
         self._swatch.setToolTip("Click to change layer colour")
         self._swatch.clicked.connect(self._pick_color)
         self._apply_swatch()
 
         self._check = QCheckBox(info.layer_type.value)
+        self._check.setObjectName("layerName")
         self._check.setChecked(True)
-        self._check.setStyleSheet("color:#ddd; font-size:12px;")
 
-        ext_lbl = QLabel(info.extension)
-        ext_lbl.setStyleSheet("color:#666; font-size:10px;")
+        ext_lbl = QLabel(info.extension.lstrip(".").lower())
+        ext_lbl.setObjectName("layerExt")
 
         layout.addWidget(self._swatch)
         layout.addWidget(self._check)
@@ -169,8 +175,9 @@ class LayerRow(QWidget):
 
     def _apply_swatch(self):
         self._swatch.setStyleSheet(
-            f"background:{self._color_hex}; border:1px solid #555;"
-            f" border-radius:2px; padding:0;"
+            f"QPushButton {{ background:{self._color_hex}; border:1px solid rgba(255,255,255,40);"
+            f" border-radius:3px; padding:0; min-width:0; }}"
+            f"QPushButton:hover {{ border-color:#ffffff; }}"
         )
 
     def _pick_color(self):
@@ -212,6 +219,8 @@ class MainWindow(QMainWindow):
         self._bbox_origin: Tuple[float, float] = (0.0, 0.0)
         self._drill_holes: List[DrillHole] = []
         self._extract_dir: Optional[str] = None   # temp folder of the open archive
+        self._project_path: Optional[str] = None
+        self._shape = None                          # BoardShape | None
 
         # Render thread state
         self._r_thread: Optional[QThread] = None
@@ -235,137 +244,115 @@ class MainWindow(QMainWindow):
         root.setSpacing(0)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(1)
         root.addWidget(splitter)
 
-        splitter.addWidget(self._build_left_panel())
-
+        # ── centre: renders ──
         self._tabs = QTabWidget()
+        self._tabs.setDocumentMode(True)
         self._viewer_2d = Viewer2D()
         self._viewer_3d = Viewer3D()
         self._viewer_2d.side_changed.connect(lambda _s: self._refresh_2d())
-        self._tabs.addTab(self._viewer_2d, "2D Layers")
+        self._viewer_2d.cursor_moved.connect(self._on_cursor)
+        self._tabs.addTab(self._viewer_2d, "2D Board")
         self._tabs.addTab(self._viewer_3d, "3D View")
         self._tabs.currentChanged.connect(self._on_tab_changed)
-        splitter.addWidget(self._tabs)
 
+        # ── right: inspector ──
+        self._inspector = Inspector(self._viewer_2d, self._viewer_3d, self._dpi)
+        self._inspector.open_requested.connect(self._open_dialog)
+        self._inspector.close_requested.connect(self._close_project)
+        self._inspector.rerender_requested.connect(self._rerender)
+
+        splitter.addWidget(self._build_left_panel())
+        splitter.addWidget(self._tabs)
+        splitter.addWidget(self._inspector)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([240, 1040])
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([250, 1000, 300])
+        self._inspector.setMinimumWidth(270)
 
         # Status bar with embedded progress bar
         self._status = QStatusBar()
+        self._status.setSizeGripEnabled(False)
         self.setStatusBar(self._status)
 
         self._progress = QProgressBar()
         self._progress.setRange(0, 100)
-        self._progress.setFixedWidth(220)
-        self._progress.setFixedHeight(16)
+        self._progress.setFixedWidth(200)
+        self._progress.setFixedHeight(14)
         self._progress.setTextVisible(True)
         self._progress.setFormat("%v / %m layers")
         self._progress.hide()
         self._status.addPermanentWidget(self._progress)
 
-        self._status.showMessage("Drop a RAR / ZIP file to open a PCB project.")
+        self._status.showMessage("Drop a ZIP / RAR / 7z of Gerber files to open a board.")
+
+        # Shortcuts
+        for keys, slot in (
+            ("Ctrl+O", self._open_dialog),
+            ("Ctrl+W", self._close_project),
+            ("F",      self._viewer_2d.fit),
+            ("R",      self._viewer_3d.reset_view),
+            ("Ctrl+1", lambda: self._tabs.setCurrentIndex(0)),
+            ("Ctrl+2", lambda: self._tabs.setCurrentIndex(1)),
+        ):
+            QShortcut(QKeySequence(keys), self, activated=slot)
 
     def _build_left_panel(self) -> QWidget:
         panel = QWidget()
-        panel.setFixedWidth(240)
+        panel.setObjectName("sidePanel")
+        panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        panel.setMinimumWidth(220)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        btn_open = QPushButton("Open RAR / ZIP…")
-        btn_open.clicked.connect(self._open_dialog)
-        layout.addWidget(btn_open)
-
-        self._btn_close = QPushButton("Close Project")
-        self._btn_close.clicked.connect(self._close_project)
-        self._btn_close.setEnabled(False)
-        self._btn_close.setStyleSheet(
-            "QPushButton:enabled { color:#ff7070; border-color:#884444; }"
-        )
-        layout.addWidget(self._btn_close)
-
-        hint = QLabel("  or drop file onto this window")
-        hint.setStyleSheet("color:#666; font-size:11px;")
-        layout.addWidget(hint)
-
-        grp = QGroupBox("Layers")
-        grp_layout = QVBoxLayout(grp)
-        grp_layout.setContentsMargins(0, 4, 0, 4)
+        # Header: title, count, All / None
+        header = QWidget()
+        header.setObjectName("panelHeader")
+        header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(14, 8, 10, 8)
+        hl.setSpacing(4)
+        title = QLabel("LAYERS")
+        title.setObjectName("panelTitle")
+        self._layer_count = QLabel("")
+        self._layer_count.setObjectName("panelCount")
+        btn_all = QPushButton("All")
+        btn_none = QPushButton("None")
+        for b, tip, slot in ((btn_all, "Show every layer", self._show_all),
+                             (btn_none, "Hide every layer", self._show_none)):
+            b.setObjectName("small")
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+        hl.addWidget(title)
+        hl.addWidget(self._layer_count)
+        hl.addStretch()
+        hl.addWidget(btn_all)
+        hl.addWidget(btn_none)
+        layout.addWidget(header)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { border: none; }")
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
 
         self._layer_container = QWidget()
         self._layer_layout = QVBoxLayout(self._layer_container)
-        self._layer_layout.setContentsMargins(4, 0, 4, 0)
+        self._layer_layout.setContentsMargins(6, 6, 6, 6)
         self._layer_layout.setSpacing(1)
         self._layer_layout.addStretch()
 
         scroll.setWidget(self._layer_container)
-        grp_layout.addWidget(scroll)
-        layout.addWidget(grp, stretch=1)
-
-        # All / None toggles
-        row = QHBoxLayout()
-        btn_all = QPushButton("All")
-        btn_none = QPushButton("None")
-        btn_all.clicked.connect(self._show_all)
-        btn_none.clicked.connect(self._show_none)
-        btn_all.setFixedHeight(24)
-        btn_none.setFixedHeight(24)
-        row.addWidget(btn_all)
-        row.addWidget(btn_none)
-        layout.addLayout(row)
-
-        # DPI + re-render
-        dpi_row = QHBoxLayout()
-        dpi_lbl = QLabel("DPI:")
-        dpi_lbl.setStyleSheet("color:#ccc;")
-        self._dpi_spin = QSpinBox()
-        self._dpi_spin.setRange(72, 1200)
-        self._dpi_spin.setValue(self._dpi)
-        self._dpi_spin.setSingleStep(50)
-        dpi_row.addWidget(dpi_lbl)
-        dpi_row.addWidget(self._dpi_spin)
-        layout.addLayout(dpi_row)
-
-        btn_rerender = QPushButton("Re-render")
-        btn_rerender.clicked.connect(self._rerender)
-        btn_rerender.setFixedHeight(26)
-        layout.addWidget(btn_rerender)
-
+        layout.addWidget(scroll, 1)
         return panel
 
     def _apply_dark_theme(self):
-        self.setStyleSheet("""
-            QMainWindow, QWidget { background:#1e1e1e; color:#ddd; }
-            QGroupBox { color:#aaa; border:1px solid #444; border-radius:4px;
-                        margin-top:8px; padding-top:4px; }
-            QGroupBox::title { subcontrol-origin:margin; left:8px; color:#aaa; }
-            QPushButton { background:#2d2d2d; color:#ddd; border:1px solid #555;
-                          border-radius:3px; padding:4px 8px; }
-            QPushButton:hover { background:#3a3a3a; }
-            QPushButton:pressed { background:#444; }
-            QPushButton:checked { background:#2e7d32; color:#fff; border-color:#4caf50; }
-            QPushButton:checked:hover { background:#388e3c; }
-            QTabWidget::pane { border:1px solid #444; }
-            QTabBar::tab { background:#2d2d2d; color:#aaa; padding:6px 16px;
-                           border:1px solid #444; }
-            QTabBar::tab:selected { background:#3a3a3a; color:#fff; }
-            QScrollBar:vertical { background:#2a2a2a; width:8px; }
-            QScrollBar::handle:vertical { background:#555; border-radius:4px; }
-            QSpinBox { background:#2d2d2d; color:#ddd; border:1px solid #555;
-                       border-radius:3px; padding:2px; }
-            QSplitter::handle { background:#333; }
-            QStatusBar { background:#161616; color:#888; }
-            QProgressBar { background:#2a2a2a; border:1px solid #555;
-                           border-radius:3px; text-align:center; color:#ccc; }
-            QProgressBar::chunk { background:#3a7dc9; border-radius:2px; }
-        """)
+        from PyQt6.QtWidgets import QApplication
+        theme.apply(QApplication.instance())
 
     # ── Drag-drop / file open ──────────────────
 
@@ -415,7 +402,8 @@ class MainWindow(QMainWindow):
         self._layers = layers
         self._visible = {l.filename: True for l in layers}
         self._build_layer_panel()
-        self._btn_close.setEnabled(True)
+        self._project_path = path
+        self._inspector.set_project(path)
 
         # Find DRR report (gives per-file layer-pair info for blind/buried vias)
         drr_paths = [
@@ -432,7 +420,7 @@ class MainWindow(QMainWindow):
         ]
         self._drill_holes = parse_drill_files(drill_paths, layer_pairs)
 
-        self._dpi = self._dpi_spin.value()
+        self._dpi = self._inspector.dpi()
         self._status.showMessage(
             f"Found {len(layers)} layers, {len(self._drill_holes)} drill holes"
             f" — rendering at {self._dpi} DPI…"
@@ -456,6 +444,7 @@ class MainWindow(QMainWindow):
             self._layer_rows.append(row)
 
         self._layer_layout.addStretch()
+        self._layer_count.setText(str(len(self._layers)))
 
     # ── 2D render thread ───────────────────────
 
@@ -513,8 +502,12 @@ class MainWindow(QMainWindow):
         n = len(self._rendered)
         w, h = get_board_size_mm(self._rendered)
         self._board_size_mm = (w, h)
+        self._shape = self._build_shape()
+        self._inspector.set_board_info(self._board_info())
+        failed = sum(1 for l in self._layers if l.failed and l.layer_type != LayerType.DRILL)
         self._status.showMessage(
-            f"Loaded {n} layers  |  Board: {w:.1f} × {h:.1f} mm  |  DPI: {self._dpi}"
+            f"Rendered {n} layers at {self._dpi} dpi"
+            + (f"  ·  {failed} could not be read" if failed else "")
         )
 
         # If user is already on the 3D tab, kick off 3D render now
@@ -524,6 +517,7 @@ class MainWindow(QMainWindow):
     # ── 3D render thread ───────────────────────
 
     def _on_tab_changed(self, index: int):
+        self._inspector.set_view_tab(index)
         if index == 1 and self._3d_dirty and self._rendered:
             self._start_3d_render()
 
@@ -574,51 +568,99 @@ class MainWindow(QMainWindow):
         gmin_x, _, gmin_y, _ = get_global_bbox(self._rendered)
         self._bbox_origin = (gmin_x, gmin_y)
 
-        # Real board outline (Edge_Cuts / .GKO / Gerber X2 Profile) + holes.
-        # Falls back to the bounding-box rectangle when there is no closed outline.
-        gmax_y = get_global_bbox(self._rendered)[3]
-        outline_paths = [l.path for l in self._layers
-                         if l.layer_type == LayerType.BOARD_OUTLINE]
-        shape = build_board_shape(outline_paths, self._drill_holes, gmin_x, gmin_y,
-                                  bsz[0], gmax_y - gmin_y)
-        self._viewer_3d.set_board_shape(shape)
+        # Real board outline (built when the 2D render finished); None →
+        # bounding-box rectangle.
+        if self._shape is None:
+            self._shape = self._build_shape()
+        self._viewer_3d.set_board_shape(self._shape)
         # Holes before images, so the first render already has them
         self._viewer_3d.set_vias(self._drill_holes or [], gmin_x, gmin_y)
         self._viewer_3d.update_layer_images(layer_images, bsz, dict(self._visible))
 
         self._3d_dirty = False
+        self._status.showMessage(f"3D view ready  ·  {len(self._rendered)} layers")
 
-        n = len(self._rendered)
-        w, h = bsz
-        v = len(self._drill_holes)
-        self._status.showMessage(
-            f"3D ready  |  {n} layers  |  {v} vias  |  Board: {w:.1f} × {h:.1f} mm"
-        )
+    # ── Board shape / info ─────────────────────
+
+    def _build_shape(self):
+        """Board outline + holes relative to the global bbox, or None."""
+        if not self._rendered:
+            return None
+        gmin_x, gmax_x, gmin_y, gmax_y = get_global_bbox(self._rendered)
+        outline_paths = [l.path for l in self._layers
+                         if l.layer_type == LayerType.BOARD_OUTLINE]
+        return build_board_shape(outline_paths, self._drill_holes, gmin_x, gmin_y,
+                                 gmax_x - gmin_x, gmax_y - gmin_y)
+
+    def _board_info(self) -> Dict[str, str]:
+        info: Dict[str, str] = {}
+        shape = self._shape
+        if shape is not None:
+            pts = np.array([p for loop in shape.loops for p in loop])
+            w = pts[:, 0].max() - pts[:, 0].min()
+            h = pts[:, 1].max() - pts[:, 1].min()
+            # Area from a fine raster of the outline (handles cut-outs and holes)
+            ppm = min(20.0, 2000.0 / max(shape.width, shape.height, 1.0))
+            H = int(np.ceil(shape.height * ppm)) + 1
+            W = int(np.ceil(shape.width * ppm)) + 1
+            area = shape.board_mask((H, W), ppm).sum() / ppm ** 2
+            info["size"] = f"{w:.2f} × {h:.2f} mm"
+            info["area"] = f"{area:.1f} mm²"
+            info["outline"] = "Detected (profile layer)"
+        else:
+            w, h = self._board_size_mm or get_board_size_mm(self._rendered)
+            info["size"] = f"{w:.2f} × {h:.2f} mm"
+            info["area"] = "—"
+            info["outline"] = "Not found · using extents"
+
+        copper = {LayerType.TOP_COPPER, LayerType.BOT_COPPER,
+                  LayerType.INNER_COPPER, LayerType.INNER_PLANE}
+        n_cu = sum(1 for l in self._layers if l.layer_type in copper)
+        info["copper"] = f"{n_cu} layer{'s' if n_cu != 1 else ''}"
+        n_gerber = sum(1 for l in self._layers if l.layer_type != LayerType.DRILL)
+        n_drill = len(self._layers) - n_gerber
+        info["files"] = f"{n_gerber} + {n_drill} drill"
+
+        holes = self._drill_holes
+        if holes:
+            plated = sum(1 for h in holes if h.plated)
+            ds = [h.diameter_mm for h in holes]
+            info["holes"] = str(len(holes))
+            info["plating"] = f"{plated} PTH · {len(holes) - plated} NPTH"
+            info["drill"] = f"{min(ds):.2f} – {max(ds):.2f} mm"
+        else:
+            info["holes"] = "0"
+            info["plating"] = "—"
+            info["drill"] = "—"
+        return info
+
+    def _on_cursor(self, px: float, py: float):
+        """2D image pixel → board coordinates (mm, Gerber origin)."""
+        size = self._viewer_2d.image_size()
+        if px < 0 or not self._rendered or size is None:
+            self._inspector.set_cursor_mm(None)
+            return
+        if self._viewer_2d.side() == "bottom":
+            px = size[0] - px          # image is mirrored
+        gmin_x, _, _, gmax_y = get_global_bbox(self._rendered)
+        ppm = self._dpi / 25.4
+        self._inspector.set_cursor_mm((gmin_x + px / ppm, gmax_y - py / ppm))
 
     # ── Compositing helpers ────────────────────
-
-    # Layers shown by the 2D Top / Bottom side views (outline on both sides)
-    _SIDE_TYPES = {
-        "top":    TOP_LAYER_TYPES | {LayerType.BOARD_OUTLINE, LayerType.MECHANICAL},
-        "bottom": BOTTOM_LAYER_TYPES | {LayerType.BOARD_OUTLINE, LayerType.MECHANICAL},
-    }
 
     def _refresh_2d(self):
         if not self._rendered:
             return
+        # Both sides show every visible layer; Bottom stacks the bottom-side
+        # layers uppermost and is mirrored (board seen from below).
         side = self._viewer_2d.side()
-        visible = dict(self._visible)
-        if side in self._SIDE_TYPES:
-            keep = self._SIDE_TYPES[side]
-            for r in self._rendered:
-                if r.info.layer_type not in keep:
-                    visible[r.info.filename] = False
         # Same canvas for every side, so the board stays in place when switching
         gmin_x, gmax_x, gmin_y, gmax_y = get_global_bbox(self._rendered)
         img = composite_layers(
-            self._rendered, visible, self._dpi,
+            self._rendered, self._visible, self._dpi,
             color_overrides=self._layer_colors or None,
             bbox=(gmin_x, gmax_x, gmin_y, gmax_y),
+            from_bottom=(side == "bottom"),
         )
         if self._drill_holes:
             img = draw_drill_holes(
@@ -662,18 +704,20 @@ class MainWindow(QMainWindow):
         self._refresh_2d()
         self._viewer_3d.set_all_visible(False)
 
-    def _rerender(self):
+    def _rerender(self, dpi: Optional[int] = None):
         if not self._layers:
             return
         self._cancel_all()
         self._rendered.clear()
+        self._shape = None
         self._3d_dirty = False
         self._viewer_2d.clear()
         self._viewer_3d.clear()
         for l in self._layers:
             l.rendered = False
             l.failed = False
-        self._dpi = self._dpi_spin.value()
+        self._dpi = dpi or self._inspector.dpi()
+        self._status.showMessage(f"Re-rendering at {self._dpi} dpi…")
         self._start_2d_render(self._layers)
 
     # ── Cleanup ────────────────────────────────
@@ -697,7 +741,7 @@ class MainWindow(QMainWindow):
         cleanup_extraction(self._extract_dir)
         self._extract_dir = None
         self.setWindowTitle("Gerber PCB Viewer")
-        self._status.showMessage("Drop a RAR / ZIP file to open a PCB project.")
+        self._status.showMessage("Drop a ZIP / RAR / 7z of Gerber files to open a board.")
 
     def _clear_state(self):
         self._layers.clear()
@@ -708,7 +752,12 @@ class MainWindow(QMainWindow):
         self._board_size_mm = None
         self._bbox_origin = (0.0, 0.0)
         self._3d_dirty = False
-        self._btn_close.setEnabled(False)
+        self._shape = None
+        self._project_path = None
+        self._inspector.set_project(None)
+        self._inspector.set_board_info(None)
+        self._inspector.set_cursor_mm(None)
+        self._layer_count.setText("")
         for row in self._layer_rows:
             self._layer_layout.removeWidget(row)
             row.deleteLater()

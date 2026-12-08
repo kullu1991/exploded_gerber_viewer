@@ -5,7 +5,7 @@ from typing import Optional, Tuple, List, Dict
 
 from PIL import Image
 
-from .layer_config import LayerInfo, LayerType, LAYER_SOLID_COLOR, LAYER_ORDER
+from .layer_config import LayerInfo, LayerType, LAYER_SOLID_COLOR, LAYER_ORDER, LAYER_ORDER_FROM_BOTTOM
 
 log = logging.getLogger(__name__)
 
@@ -131,12 +131,16 @@ def composite_layers(
     background: Tuple[int, int, int] = (30, 30, 30),
     color_overrides: Optional[Dict[str, Tuple[int, int, int]]] = None,
     bbox: Optional[Tuple[float, float, float, float]] = None,
+    from_bottom: bool = False,
 ) -> Image.Image:
     """Composite all visible rendered layers into one RGBA image.
 
     *bbox* (min_x, max_x, min_y, max_y) fixes the canvas extent; by default it
     is the union of the visible layers' extents.
+    *from_bottom* stacks the bottom-side layers uppermost (board seen from
+    below). The image is not mirrored here.
     """
+    order = LAYER_ORDER_FROM_BOTTOM if from_bottom else LAYER_ORDER
     active = [
         r for r in rendered
         if visible.get(r.info.filename, True)
@@ -161,7 +165,7 @@ def composite_layers(
 
     active_sorted = sorted(
         active,
-        key=lambda r: LAYER_ORDER.get(r.info.layer_type, 99),
+        key=lambda r: order.get(r.info.layer_type, 99),
     )
 
     for rl in active_sorted:

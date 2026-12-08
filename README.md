@@ -29,15 +29,15 @@ unzip it anywhere and run **`GerberViewer.exe`**. No Python installation is need
 ## Features
 
 - **Drag and drop** a RAR / ZIP archive to load a PCB project — no manual extraction needed
-- **2D layer viewer** — all layers composited in the correct PCB stack order with zoom and pan
-- **Per-layer toggle** — show or hide individual layers in real time in both 2D and 3D
-- **3D Board mode** — realistic PCB with green FR4 substrate and composited top / bottom copper, silk and mask textures
-- **3D Exploded mode** — one transparent plane per layer type, separated by an adjustable spread distance so you can see the full layer stack
-- **Spread slider** — collapse or explode the layer stack from 0.1 to 5 mm in 0.1 mm steps
-- **Camera presets** — Top, Isometric and Side view buttons
-- **Progress bars** — inside each tab and in the status bar during rendering
-- **DPI control** — 72 – 1200 DPI re-render for quality vs speed trade-off
-- Supports Altium Designer Gerber output (RS-274X) and standard Gerber packages
+- **Three-pane workspace** — layers on the left, render in the middle, inspector on the right
+- **2D board view** — all layers composited in PCB stack order; **Top** / **Bottom** sides (bottom is mirrored, bottom layers uppermost); zoom, pan and a live cursor readout in mm
+- **Per-layer toggle and colour** — show, hide or recolour individual layers in both 2D and 3D
+- **3D Board mode** — the real board outline (cut-outs, mounting holes, castellations) with a realistic mask / copper / silkscreen finish
+- **3D Exploded mode** — one plane per layer type, separated by a 0.1 – 5 mm spread
+- **Camera presets** — Top, Bottom, Isometric and Side, plus tilt / turn / roll sliders
+- **Board info** — size, area, outline detection, copper layer count, hole counts (PTH / NPTH) and drill range
+- **Resolution control** — 72 – 1200 dpi re-render for quality vs speed
+- Supports KiCad and Altium Gerber output (RS-274X / X2), including aperture-macro pads
 
 ---
 
@@ -79,13 +79,18 @@ or from the terminal:
 ## Usage
 
 1. Launch the app
-2. Drop a `.rar` or `.zip` Gerber archive onto the window (or click **Open RAR / ZIP…**)
-3. The 2D view renders all layers automatically — use the layer panel on the left to toggle visibility
-4. Switch to the **3D View** tab to build the 3D model
-   - Use **Board** mode for a realistic PCB appearance
-   - Use **Exploded** mode to see individual layer types spread apart
-   - Drag the **Spread** slider to control layer separation
-   - Rotate with left-drag, zoom with scroll, pan with right-drag
+2. Drop a `.zip`, `.rar` or `.7z` Gerber archive onto the window (or **Open…** in the Inspector, `Ctrl+O`)
+3. The **2D Board** tab renders all layers — toggle layers in the left panel, switch **Top / Bottom** in the Inspector
+4. Switch to the **3D View** tab (`Ctrl+2`) to build the 3D model; the Inspector's View section switches with it
+   - **Board** mode for a realistic PCB, **Exploded** mode with the **Spread** slider to separate layers
+   - Rotate with left-drag, zoom with scroll, pan with right-drag; `R` resets the view
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+O` / `Ctrl+W` | Open / close a project |
+| `Ctrl+1` / `Ctrl+2` | 2D / 3D tab |
+| `F` | Fit the 2D view |
+| `R` | Reset the 3D view |
 
 ---
 
@@ -101,11 +106,16 @@ exploded_gerber_viewer/
 │   └── 3d_view.png
 └── app/
     ├── layer_config.py   # Layer type definitions, colors, extension map
-    ├── extractor.py      # RAR / ZIP extraction via 7-Zip
+    ├── extractor.py      # RAR / ZIP / 7z extraction
     ├── renderer.py       # Gerber → PIL images, global-bbox compositing
-    ├── view_2d.py        # 2D QGraphicsView with zoom / pan
+    ├── gerber_fix.py     # Expands aperture-macro pads for the rasteriser
+    ├── board_shape.py    # Board outline + holes from the profile layer
+    ├── drill_parser.py   # Excellon drill files / Altium DRR
+    ├── view_2d.py        # 2D render surface (zoom / pan / cursor)
     ├── view_3d.py        # 3D viewer (pyvistaqt) — Board and Exploded modes
-    └── window.py         # Main window, background render workers, layer panel
+    ├── inspector.py      # Right-hand panel: project, board info, view, render
+    ├── theme.py          # Dark theme palette and stylesheet
+    └── window.py         # Main window, three-pane layout, render workers
 ```
 
 ---
