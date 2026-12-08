@@ -38,11 +38,38 @@ def worker_count() -> int:
     return max(1, min(cpus - 1, _MAX_WORKERS))
 
 
+def _exit_with_parent():
+    """End this worker as soon as the app process is gone — also when the app
+    is killed or crashes, which skips the normal pool shutdown and would
+    otherwise leave the workers running (holding memory and locking files)."""
+    import threading
+    ppid = os.getppid()
+
+    def watch():
+        if os.name == "nt":
+            import ctypes
+            SYNCHRONIZE, INFINITE = 0x00100000, 0xFFFFFFFF
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(SYNCHRONIZE, False, ppid)
+            if not h:
+                os._exit(0)                   # parent already gone
+            k32.WaitForSingleObject(h, INFINITE)
+            os._exit(0)
+        else:
+            import time
+            while os.getppid() == ppid:
+                time.sleep(2)
+            os._exit(0)
+
+    threading.Thread(target=watch, name="parent-watch", daemon=True).start()
+
+
 def _init_worker():
     # Runs first in each new worker, before anything imports numpy, so the
     # math libraries start with a single thread.
     for k in _THREAD_ENV:
         os.environ[k] = "1"
+    _exit_with_parent()
     # Quiet, and pay the pygerber import once per worker.
     logging.getLogger().setLevel(logging.ERROR)
     try:

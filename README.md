@@ -6,10 +6,15 @@ A local PCB Gerber file viewer built with Python. Load any RAR or ZIP archive of
 
 ## Download
 
-Get **`ExplodedGerberViewer-v1.0.0-windows-x64.zip`** from the
-[latest release](https://github.com/kullu1991/exploded_gerber_viewer/releases/latest),
-unzip it anywhere and run **`GerberViewer.exe`**. No Python installation is needed
-(64-bit Windows 10 / 11). You can also drop a Gerber archive onto `GerberViewer.exe`.
+From the [latest release](https://github.com/kullu1991/exploded_gerber_viewer/releases/latest)
+(64-bit Windows 10 / 11, no Python needed):
+
+- **Installer** — `GerberPCBViewer-<version>-setup.exe`: Start-menu entry, optional desktop
+  icon, uninstaller, and *Open with → Gerber PCB Viewer* for `.zip` / `.rar` / `.7z` archives.
+  Installs for the current user without admin rights (or for all users, if you choose).
+- **Portable** — unzip the `windows-x64.zip` anywhere and run **`GerberViewer.exe`**.
+
+You can also drop a Gerber archive onto `GerberViewer.exe`.
 
 > Windows SmartScreen may say *"Windows protected your PC"* because the program is new and not
 > code-signed. Click **More info → Run anyway**.
@@ -86,6 +91,9 @@ or from the terminal:
 4. Switch to the **3D View** tab (`Ctrl+2`) to build the 3D model; the Inspector's View section switches with it
    - **Board** mode for a realistic PCB, **Exploded** mode with the **Spread** slider to separate layers
    - Rotate with left-drag, zoom with scroll, pan with right-drag; `R` resets the view
+   - Tilt / Turn / Roll show absolute angles (Top view = 0°, 0°, 0°) and follow the mouse
+5. Switch to the **Copper Nets** tab (`Ctrl+3`) to check connectivity: the left panel lists every
+   net (shorts and opens first); click a net or any copper to highlight it on all layers
 
 | Shortcut | Action |
 |---|---|
@@ -97,6 +105,20 @@ or from the terminal:
 
 ---
 
+## Building the Windows exe and installer
+
+Needs the `.venv` from [Installation](#installation) and [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+
+```bat
+build_installer.bat
+```
+
+This draws the icon, builds `dist\GerberViewer\GerberViewer.exe` with PyInstaller, then compiles
+`dist\installer\GerberPCBViewer-<version>-setup.exe`. The version comes from `APP_VERSION` in
+`main.py`.
+
+---
+
 ## Project Structure
 
 ```
@@ -104,6 +126,13 @@ exploded_gerber_viewer/
 ├── main.py               # Entry point
 ├── launch.bat            # Double-click launcher (Windows)
 ├── requirements.txt
+├── gerber_viewer.spec    # PyInstaller build
+├── build_installer.bat   # Builds the exe and the installer
+├── installer/
+│   └── GerberViewer.iss  # Inno Setup script
+├── assets/               # App icon (.ico / .png)
+├── tools/
+│   └── make_icon.py      # Draws the app icon
 ├── images/
 │   ├── main_screen.png
 │   └── 3d_view.png
@@ -118,6 +147,8 @@ exploded_gerber_viewer/
     ├── view_2d.py        # 2D render surface (zoom / pan / cursor)
     ├── view_3d.py        # 3D viewer (pyvistaqt) — Board and Exploded modes
     ├── view_copper.py    # Copper Nets view: synced per-layer panels, net highlight
+    ├── net_list.py       # Left-panel net list for the Copper Nets tab
+    ├── render_pool.py    # Parallel layer rendering in worker processes
     ├── inspector.py      # Right-hand panel: project, board info, view, render
     ├── theme.py          # Dark theme palette and stylesheet
     └── window.py         # Main window, three-pane layout, render workers
