@@ -7,8 +7,12 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QSlider, QCheckBox, QButtonGroup, QStackedWidget, QScrollArea,
     QSizePolicy, QFrame, QListWidget, QListWidgetItem, QComboBox, QCompleter,
+    QToolButton,
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QEvent, QTimer
+from PyQt6.QtCore import Qt, pyqtSignal, QEvent, QTimer, QPointF, QSize
+from PyQt6.QtGui import QColor, QIcon, QPixmap
+
+from . import theme
 
 from .view_2d import Viewer2D
 from .view_3d import Viewer3D, SPREAD_MAX_MM
@@ -33,6 +37,59 @@ class Section(QWidget):
         self.body = QVBoxLayout()
         self.body.setSpacing(8)
         outer.addLayout(self.body)
+
+
+def _draw_icon(kind: str, color: str, size: int = 18) -> QPixmap:
+    """Small line icons drawn in code (crisp at any DPI scale)."""
+    from PyQt6.QtGui import QPainter, QPen, QPainterPath
+    scale = 3                                   # draw big, let Qt scale down
+    pm = QPixmap(size * scale, size * scale)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(scale, scale)
+    pen = QPen(QColor(color), 1.6)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    if kind == "open":                          # open folder
+        path = QPainterPath()
+        path.moveTo(2.5, 14.5)
+        path.lineTo(2.5, 4.5)
+        path.lineTo(7.0, 4.5)
+        path.lineTo(8.5, 6.0)
+        path.lineTo(14.0, 6.0)
+        path.lineTo(14.0, 8.0)
+        p.drawPath(path)
+        lid = QPainterPath()
+        lid.moveTo(2.5, 14.5)
+        lid.lineTo(5.0, 8.5)
+        lid.lineTo(16.0, 8.5)
+        lid.lineTo(13.5, 14.5)
+        lid.closeSubpath()
+        p.drawPath(lid)
+    elif kind == "close":                       # ×
+        p.drawLine(QPointF(5, 5), QPointF(13, 13))
+        p.drawLine(QPointF(13, 5), QPointF(5, 13))
+    p.end()
+    pm.setDevicePixelRatio(scale)
+    return pm
+
+
+def _icon_button(kind: str, tip: str, hover: Optional[str] = None) -> QToolButton:
+    """Flat icon-only button: muted, brightens (or takes *hover* colour) on hover."""
+    icon = QIcon()
+    icon.addPixmap(_draw_icon(kind, theme.TEXT_MUTED), QIcon.Mode.Normal)
+    icon.addPixmap(_draw_icon(kind, hover or theme.TEXT), QIcon.Mode.Active)
+    icon.addPixmap(_draw_icon(kind, theme.TEXT_FAINT), QIcon.Mode.Disabled)
+    b = QToolButton()
+    b.setObjectName("flatIcon")
+    b.setIcon(icon)
+    b.setIconSize(QSize(18, 18))
+    b.setAutoRaise(True)
+    b.setToolTip(tip)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    return b
 
 
 class Segmented(QFrame):
@@ -193,21 +250,22 @@ class Inspector(QWidget):
         s = Section("Project")
         self._proj_name = _elided("No project open", "projectName")
         self._proj_path = _elided("", "projectPath", Qt.TextElideMode.ElideLeft)
-        s.body.addWidget(self._proj_name)
-        s.body.addWidget(self._proj_path)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        text.addWidget(self._proj_name)
+        text.addWidget(self._proj_path)
+
+        b_open = _icon_button("open", "Open a ZIP / RAR / 7z archive of Gerber files (Ctrl+O)")
+        b_open.clicked.connect(self.open_requested)
+        self._b_close = _icon_button("close", "Close the current project (Ctrl+W)",
+                                     hover=theme.DANGER)
+        self._b_close.clicked.connect(self.close_requested)
 
         row = QHBoxLayout()
-        row.setSpacing(6)
-        b_open = QPushButton("Open…")
-        b_open.setObjectName("primary")
-        b_open.setToolTip("Open a ZIP / RAR / 7z archive of Gerber files (Ctrl+O)")
-        b_open.clicked.connect(self.open_requested)
-        self._b_close = QPushButton("Close")
-        self._b_close.setObjectName("danger")
-        self._b_close.setToolTip("Close the current project (Ctrl+W)")
-        self._b_close.clicked.connect(self.close_requested)
-        row.addWidget(b_open, 1)
-        row.addWidget(self._b_close, 1)
+        row.setSpacing(2)
+        row.addLayout(text, 1)
+        row.addWidget(b_open, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self._b_close, 0, Qt.AlignmentFlag.AlignVCenter)
         s.body.addLayout(row)
         self._col.addWidget(s)
 

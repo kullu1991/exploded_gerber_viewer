@@ -5,7 +5,7 @@ from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QSplitter,
     QTabWidget, QLabel, QCheckBox, QPushButton, QFileDialog,
     QGroupBox, QSpinBox, QStatusBar, QScrollArea, QMessageBox,
-    QProgressBar,
+    QProgressBar, QStackedWidget,
 )
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QShortcut, QKeySequence
 from PyQt6.QtCore import Qt, QThread, QObject, pyqtSignal
@@ -29,6 +29,7 @@ from .drill_parser import parse_drill_files, parse_drr, DrillHole
 from .board_shape import build_board_shape
 from .inspector import Inspector
 from .view_copper import CopperView
+from .net_list import NetListPanel
 from . import render_pool
 from .connectivity import analyse as analyse_connectivity
 from . import theme
@@ -350,7 +351,15 @@ class MainWindow(QMainWindow):
         self._inspector.close_requested.connect(self._close_project)
         self._inspector.rerender_requested.connect(self._rerender)
 
-        splitter.addWidget(self._build_left_panel())
+        # ── left: layers (2D / 3D) or nets (Copper Nets) ──
+        self._net_list = NetListPanel()
+        self._net_list.net_clicked.connect(self._viewer_cu.select_net)
+        self._net_list.net_activated.connect(self._zoom_to_net)
+        self._viewer_cu.selection_changed.connect(self._net_list.show_selection)
+        self._left = QStackedWidget()
+        self._left.addWidget(self._build_left_panel())
+        self._left.addWidget(self._net_list)
+        splitter.addWidget(self._left)
         splitter.addWidget(self._tabs)
         splitter.addWidget(self._inspector)
         splitter.setStretchFactor(0, 0)
@@ -609,8 +618,16 @@ class MainWindow(QMainWindow):
 
     # ── 3D render thread ───────────────────────
 
+    def _zoom_to_net(self, net: str):
+        res = self._viewer_cu.result()
+        if res is None or net not in res.net_components:
+            return
+        self._viewer_cu.select_net(net)
+        self._viewer_cu.zoom_to_component(res.net_components[net][0])
+
     def _on_tab_changed(self, index: int):
         self._inspector.set_view_tab(index)
+        self._left.setCurrentIndex(1 if index == 2 else 0)
         if index == 1 and self._3d_dirty and self._rendered:
             self._start_3d_render()
         elif index == 2 and self._cu_dirty and self._rendered:
@@ -665,9 +682,11 @@ class MainWindow(QMainWindow):
             self._viewer_cu.show_message("No copper layers",
                                          "This archive has no copper Gerbers to trace.")
             self._inspector.set_conn_result(None)
+            self._net_list.set_result(None)
             return
         self._viewer_cu.set_result(res)
         self._inspector.set_conn_result(res)
+        self._net_list.set_result(res)
         ns, no = len(res.shorts), len(res.opens)
         verdict = "no shorts or opens" if not (ns or no) else f"{ns} short(s), {no} open(s)"
         self._status.showMessage(
@@ -880,6 +899,7 @@ class MainWindow(QMainWindow):
         self._viewer_3d.clear()
         self._viewer_cu.clear()
         self._inspector.set_conn_result(None)
+        self._net_list.set_result(None)
         for l in self._layers:
             l.rendered = False
             l.failed = False
@@ -937,6 +957,7 @@ class MainWindow(QMainWindow):
         self._inspector.set_board_info(None)
         self._inspector.set_cursor_mm(None)
         self._inspector.set_conn_result(None)
+        self._net_list.set_result(None)
         self._cu_dirty = False
         self._layer_count.setText("")
         for row in self._layer_rows:
