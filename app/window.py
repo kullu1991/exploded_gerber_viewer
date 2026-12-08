@@ -287,7 +287,7 @@ class MainWindow(QMainWindow):
         self._rendered:   List[RenderedLayer]  = []
         self._visible:    Dict[str, bool]      = {}
         self._layer_colors: Dict[str, Tuple[int,int,int]] = {}  # filename → (r,g,b)
-        self._dpi: int = 300
+        self._dpi: int = 600   # default render resolution
         self._layer_rows: List[LayerRow]       = []
         self._board_size_mm: Optional[Tuple[float, float]] = None
         self._bbox_origin: Tuple[float, float] = (0.0, 0.0)
@@ -867,7 +867,10 @@ class MainWindow(QMainWindow):
 
     def _rerender(self, dpi: Optional[int] = None):
         if not self._layers:
-            return
+            return                      # no project: the choice applies on next open
+        dpi = dpi or self._inspector.dpi()
+        if dpi == self._dpi and (self._rendered or self._r_thread is not None):
+            return                      # already shown / rendering at this resolution
         self._cancel_all()
         self._rendered.clear()
         self._shape = None

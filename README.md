@@ -38,7 +38,7 @@ unzip it anywhere and run **`GerberViewer.exe`**. No Python installation is need
 - **Connectivity check** — compares the traced copper with the Gerber X2 net names and lists every **short** (copper joining two nets) and **open** (a net split into separate pieces); click an entry to jump to it
 - **Camera presets** — Top, Bottom, Isometric and Side, plus tilt / turn / roll sliders
 - **Board info** — size, area, outline detection, copper layer count, hole counts (PTH / NPTH) and drill range
-- **Resolution control** — 72 – 1200 dpi re-render for quality vs speed
+- **Resolution control** — one click renders at 150 / 300 / 450 / 600 / 900 / 1200 dpi (quality vs speed)
 - Supports KiCad and Altium Gerber output (RS-274X / X2), including aperture-macro pads
 
 ---
