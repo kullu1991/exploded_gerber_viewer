@@ -178,7 +178,6 @@ class Inspector(QWidget):
         # keep controls in sync with the viewers
         viewer_2d.zoom_changed.connect(self._on_zoom)
         viewer_3d.mode_changed.connect(self._on_mode)
-        viewer_3d.rotation_reset.connect(self._zero_rotation)
         viewer_3d.rotation_changed.connect(self._follow_rotation)
         copper.selection_changed.connect(self._on_net_selected)
         copper.cursor_moved.connect(self._on_cu_cursor)
@@ -348,10 +347,10 @@ class Inspector(QWidget):
         cg.setContentsMargins(0, 0, 0, 0)
         cg.setSpacing(4)
         for i, (key, label, tip) in enumerate([
-            ("top", "Top", "Look straight down at the top side"),
-            ("bottom", "Bottom", "Look straight up at the bottom side"),
-            ("iso", "Iso", "Isometric view"),
-            ("side", "Side", "Side view"),
+            ("top", "Top", "Look straight down at the top side — 0°, 0°, 0°"),
+            ("bottom", "Bottom", "Look straight up at the bottom side — tilt 180°, turn 180°"),
+            ("iso", "Iso", "Isometric from the south-east, north up — tilt 55°, turn 45°"),
+            ("side", "Side", "Edge-on from the south — tilt 90°"),
         ]):
             b = QPushButton(label)
             b.setToolTip(tip)
@@ -361,9 +360,9 @@ class Inspector(QWidget):
 
         # Rotation
         self._rot: Dict[str, tuple] = {}
-        for axis, name, tip in (("x", "Tilt", "Elevation — tilt up / down"),
-                                ("y", "Turn", "Azimuth — rotate left / right"),
-                                ("z", "Roll", "Roll around the view axis")):
+        for axis, name, tip in (("x", "Tilt", "Swing down from straight above — 0° top view, 90° edge-on from the south, 180° from below"),
+                                ("y", "Turn", "Around the board's normal, counter-clockwise seen from above — 45° = from the south-east"),
+                                ("z", "Roll", "Around the line of sight")):
             rw = QWidget()
             rr = QHBoxLayout(rw)
             rr.setContentsMargins(0, 0, 0, 0)
@@ -382,7 +381,7 @@ class Inspector(QWidget):
             self._rot[axis] = (sl, val)
 
         b_reset = QPushButton("Reset view")
-        b_reset.setToolTip("Isometric view, rotations back to 0 (R)")
+        b_reset.setToolTip("Isometric view from the south-east: tilt 55°, turn 45°, roll 0° (R)")
         b_reset.clicked.connect(self._v3d.reset_view)
         col.addLayout(_field_row("", b_reset))
 
@@ -649,13 +648,6 @@ class Inspector(QWidget):
             sl.setValue(int(round(max(sl.minimum(), min(sl.maximum(), v)))))
             sl.blockSignals(False)
             val.setText(f"{int(round(v))}°")
-
-    def _zero_rotation(self):
-        for sl, val in self._rot.values():
-            sl.blockSignals(True)
-            sl.setValue(0)
-            sl.blockSignals(False)
-            val.setText("0°")
 
     # ── render ──────────────────────────────
     def _build_render(self, dpi: int):
