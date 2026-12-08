@@ -15,6 +15,7 @@ from PIL import Image
 
 from .layer_config import (
     LayerInfo, LayerType, LAYER_DISPLAY_COLOR, LAYER_ORDER,
+    TOP_LAYER_TYPES, BOTTOM_LAYER_TYPES,
 )
 from .extractor import extract_archive, discover_layers, cleanup_extraction
 from .renderer import (
@@ -241,6 +242,7 @@ class MainWindow(QMainWindow):
         self._tabs = QTabWidget()
         self._viewer_2d = Viewer2D()
         self._viewer_3d = Viewer3D()
+        self._viewer_2d.side_changed.connect(lambda _s: self._refresh_2d())
         self._tabs.addTab(self._viewer_2d, "2D Layers")
         self._tabs.addTab(self._viewer_3d, "3D View")
         self._tabs.currentChanged.connect(self._on_tab_changed)
@@ -595,20 +597,38 @@ class MainWindow(QMainWindow):
 
     # ── Compositing helpers ────────────────────
 
+    # Layers shown by the 2D Top / Bottom side views (outline on both sides)
+    _SIDE_TYPES = {
+        "top":    TOP_LAYER_TYPES | {LayerType.BOARD_OUTLINE, LayerType.MECHANICAL},
+        "bottom": BOTTOM_LAYER_TYPES | {LayerType.BOARD_OUTLINE, LayerType.MECHANICAL},
+    }
+
     def _refresh_2d(self):
         if not self._rendered:
             return
+        side = self._viewer_2d.side()
+        visible = dict(self._visible)
+        if side in self._SIDE_TYPES:
+            keep = self._SIDE_TYPES[side]
+            for r in self._rendered:
+                if r.info.layer_type not in keep:
+                    visible[r.info.filename] = False
+        # Same canvas for every side, so the board stays in place when switching
+        gmin_x, gmax_x, gmin_y, gmax_y = get_global_bbox(self._rendered)
         img = composite_layers(
-            self._rendered, self._visible, self._dpi,
+            self._rendered, visible, self._dpi,
             color_overrides=self._layer_colors or None,
+            bbox=(gmin_x, gmax_x, gmin_y, gmax_y),
         )
         if self._drill_holes:
-            gmin_x, gmax_x, gmin_y, gmax_y = get_global_bbox(self._rendered)
             img = draw_drill_holes(
                 img, self._drill_holes,
                 gmin_x, gmax_x, gmin_y, gmax_y,
                 self._dpi,
             )
+        if side == "bottom":
+            # Seen from below: mirror left↔right
+            img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         bsz = get_board_size_mm(self._rendered)
         self._viewer_2d.update_image(img, bsz)
 

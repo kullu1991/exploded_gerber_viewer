@@ -130,20 +130,28 @@ def composite_layers(
     dpi: int = 300,
     background: Tuple[int, int, int] = (30, 30, 30),
     color_overrides: Optional[Dict[str, Tuple[int, int, int]]] = None,
+    bbox: Optional[Tuple[float, float, float, float]] = None,
 ) -> Image.Image:
-    """Composite all visible rendered layers into one RGBA image."""
+    """Composite all visible rendered layers into one RGBA image.
+
+    *bbox* (min_x, max_x, min_y, max_y) fixes the canvas extent; by default it
+    is the union of the visible layers' extents.
+    """
     active = [
         r for r in rendered
         if visible.get(r.info.filename, True)
     ]
 
-    if not active:
+    if not active and bbox is None:
         return Image.new("RGBA", (800, 600), (*background, 255))
 
-    gmin_x = min(r.min_x_mm for r in active)
-    gmax_x = max(r.max_x_mm for r in active)
-    gmin_y = min(r.min_y_mm for r in active)
-    gmax_y = max(r.max_y_mm for r in active)
+    if bbox is not None:
+        gmin_x, gmax_x, gmin_y, gmax_y = bbox
+    else:
+        gmin_x = min(r.min_x_mm for r in active)
+        gmax_x = max(r.max_x_mm for r in active)
+        gmin_y = min(r.min_y_mm for r in active)
+        gmax_y = max(r.max_y_mm for r in active)
 
     px_per_mm = dpi / 25.4
     canvas_w = max(1, int((gmax_x - gmin_x) * px_per_mm) + 2)
