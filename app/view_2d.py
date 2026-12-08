@@ -1,12 +1,14 @@
 from PyQt6.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
-    QWidget, QVBoxLayout, QHBoxLayout, QToolBar, QPushButton, QLabel,
+    QWidget, QVBoxLayout, QLabel, QStackedWidget,
 )
-from PyQt6.QtGui import QPixmap, QImage, QWheelEvent, QMouseEvent, QTransform, QPainter
-from PyQt6.QtCore import Qt, QPoint, pyqtSignal
+from PyQt6.QtGui import QPixmap, QImage, QWheelEvent, QMouseEvent, QPainter, QColor
+from PyQt6.QtCore import Qt, pyqtSignal
 
 from PIL import Image
-import numpy as np
+
+
+CANVAS_BG = "#0e1014"   # shared with the 3D viewport
 
 
 def pil_to_qpixmap(image: Image.Image) -> QPixmap:
@@ -18,6 +20,9 @@ def pil_to_qpixmap(image: Image.Image) -> QPixmap:
 
 
 class PCBGraphicsView(QGraphicsView):
+    zoom_changed = pyqtSignal(float)          # 1.0 = 100 %
+    cursor_moved = pyqtSignal(float, float)   # image pixel coords; (-1,-1) = left
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._scene = QGraphicsScene(self)
@@ -30,11 +35,13 @@ class PCBGraphicsView(QGraphicsView):
 
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setRenderHints(
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
         )
-        self.setBackgroundBrush(Qt.GlobalColor.black)
+        self.setBackgroundBrush(QColor(CANVAS_BG))
+        self.setFrameShape(QGraphicsView.Shape.NoFrame)
+        self.setMouseTracking(True)
         self._zoom = 1.0
 
     def set_image(self, image: Image.Image):
@@ -44,121 +51,117 @@ class PCBGraphicsView(QGraphicsView):
 
     def fit_view(self):
         self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
-        t = self.transform()
-        self._zoom = t.m11()
+        self._zoom = self.transform().m11()
+        self.zoom_changed.emit(self._zoom)
+
+    def _scale_by(self, factor: float):
+        self.scale(factor, factor)
+        self._zoom *= factor
+        self.zoom_changed.emit(self._zoom)
 
     def wheelEvent(self, event: QWheelEvent):
-        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
-        self._zoom *= factor
-        self.scale(factor, factor)
+        self._scale_by(1.15 if event.angleDelta().y() > 0 else 1 / 1.15)
 
     def zoom_in(self):
-        self.scale(1.25, 1.25)
-        self._zoom *= 1.25
+        self._scale_by(1.25)
 
     def zoom_out(self):
-        self.scale(1 / 1.25, 1 / 1.25)
-        self._zoom /= 1.25
+        self._scale_by(1 / 1.25)
 
     def zoom_level(self) -> float:
         return self._zoom
 
+    def mouseMoveEvent(self, event: QMouseEvent):
+        super().mouseMoveEvent(event)
+        p = self.mapToScene(event.position().toPoint())
+        rect = self._pixmap_item.boundingRect()
+        if rect.contains(p):
+            self.cursor_moved.emit(p.x(), p.y())
+        else:
+            self.cursor_moved.emit(-1.0, -1.0)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.cursor_moved.emit(-1.0, -1.0)
+
 
 class Viewer2D(QWidget):
-    # "all" | "top" | "bottom" — which side of the board to show
-    side_changed = pyqtSignal(str)
+    """2D render surface. Controls live in the inspector panel."""
+
+    side_changed = pyqtSignal(str)            # "top" | "bottom"
+    zoom_changed = pyqtSignal(float)
+    cursor_moved = pyqtSignal(float, float)   # image pixel coords; (-1,-1) = none
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._image: Image.Image | None = None
-        self._side = "all"
+        self._side = "top"
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Toolbar
-        toolbar = QToolBar()
-        btn_fit = QPushButton("Fit")
-        btn_zoom_in = QPushButton("+")
-        btn_zoom_out = QPushButton("−")
-        self._lbl_zoom = QLabel("100%")
-        self._lbl_size = QLabel("")
+        self._stack = QStackedWidget()
 
-        btn_fit.setFixedWidth(40)
-        btn_zoom_in.setFixedWidth(30)
-        btn_zoom_out.setFixedWidth(30)
-        self._lbl_zoom.setFixedWidth(55)
-
-        toolbar.addWidget(btn_fit)
-        toolbar.addWidget(btn_zoom_out)
-        toolbar.addWidget(self._lbl_zoom)
-        toolbar.addWidget(btn_zoom_in)
-        toolbar.addSeparator()
-
-        # Side selector: All layers / Top side / Bottom side (mirrored)
-        toolbar.addWidget(QLabel("  View: "))
-        self._side_btns = {}
-        for label, side, tip in (
-            ("All", "all", "All layers, seen from the top"),
-            ("Top", "top", "Top-side layers, seen from the top"),
-            ("Bottom", "bottom", "Bottom-side layers, seen from below (mirrored)"),
-        ):
-            b = QPushButton(label)
-            b.setCheckable(True)
-            b.setToolTip(tip)
-            b.setFixedHeight(24)
-            b.clicked.connect(lambda _, s=side: self.set_side(s))
-            toolbar.addWidget(b)
-            self._side_btns[side] = b
-        self._side_btns["all"].setChecked(True)
-        toolbar.addSeparator()
-        toolbar.addWidget(self._lbl_size)
+        empty = QWidget()
+        empty.setObjectName("viewportPlaceholder")
+        el = QVBoxLayout(empty)
+        el.addStretch()
+        title = QLabel("No board loaded")
+        title.setObjectName("placeholderTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub = QLabel("Drop a ZIP / RAR / 7z of Gerber files here,\n"
+                     "or use  Open…  in the Project panel")
+        sub.setObjectName("placeholderText")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        el.addWidget(title)
+        el.addSpacing(6)
+        el.addWidget(sub)
+        el.addStretch()
 
         self._view = PCBGraphicsView()
+        self._view.zoom_changed.connect(self.zoom_changed)
+        self._view.cursor_moved.connect(self.cursor_moved)
 
-        layout.addWidget(toolbar)
-        layout.addWidget(self._view)
-
-        btn_fit.clicked.connect(self._fit)
-        btn_zoom_in.clicked.connect(self._zoom_in)
-        btn_zoom_out.clicked.connect(self._zoom_out)
+        self._stack.addWidget(empty)
+        self._stack.addWidget(self._view)
+        layout.addWidget(self._stack)
 
     def update_image(self, image: Image.Image, board_size_mm=None):
+        # Keep the user's zoom / pan when only the content changes (layer
+        # toggles, side switch); refit when a new board or DPI arrives.
+        refit = self._image is None or self._image.size != image.size
         self._image = image
         self._view.set_image(image)
-        self._view.fit_view()
-        self._update_labels()
-        if board_size_mm:
-            w, h = board_size_mm
-            self._lbl_size.setText(f"  {w:.1f} × {h:.1f} mm")
+        self._stack.setCurrentIndex(1)
+        if refit:
+            self._view.fit_view()
 
+    # ── control API ──────────────────────────
     def side(self) -> str:
         return self._side
 
     def set_side(self, side: str):
-        for s, b in self._side_btns.items():
-            b.setChecked(s == side)
         if side != self._side:
             self._side = side
             self.side_changed.emit(side)
 
-    def _fit(self):
+    def fit(self):
         self._view.fit_view()
-        self._update_labels()
 
-    def _zoom_in(self):
+    def zoom_in(self):
         self._view.zoom_in()
-        self._update_labels()
 
-    def _zoom_out(self):
+    def zoom_out(self):
         self._view.zoom_out()
-        self._update_labels()
 
-    def _update_labels(self):
-        pct = int(self._view.zoom_level() * 100)
-        self._lbl_zoom.setText(f"{pct}%")
+    def zoom_level(self) -> float:
+        return self._view.zoom_level()
+
+    def image_size(self):
+        return None if self._image is None else self._image.size
 
     def clear(self):
+        self._image = None
         self._view._pixmap_item.setPixmap(QPixmap())
-        self._lbl_size.setText("")
+        self._stack.setCurrentIndex(0)

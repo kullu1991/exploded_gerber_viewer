@@ -80,6 +80,12 @@ def _parse_file(filepath: str) -> List[DrillHole]:
     with open(filepath, "r", errors="ignore") as f:
         lines = f.readlines()
 
+    # Filename fallback (e.g. "board-NPTH.drl", "…-NonPlated.TXT"); header
+    # comments, when present, override it below.
+    stem = os.path.basename(filepath).upper().replace("_", "-")
+    if "NPTH" in stem or "NON-PLATED" in stem or "NONPLATED" in stem:
+        plated = False
+
     i = 0
     while i < len(lines):
         line = lines[i].strip()
@@ -92,9 +98,11 @@ def _parse_file(filepath: str) -> List[DrillHole]:
             m = re.search(r"FILE_FORMAT=(\d+):(\d+)", line)
             if m:
                 coord_divisor = 10 ** int(m.group(2))
-            if "TYPE=NON_PLATED" in line:
+            # Altium: TYPE=NON_PLATED / TYPE=PLATED
+            # KiCad & other X2 writers: "#@! TF.FileFunction,NonPlated,…" / ",Plated,…"
+            if "TYPE=NON_PLATED" in line or "FileFunction,NonPlated" in line:
                 plated = False
-            elif "TYPE=PLATED" in line:
+            elif "TYPE=PLATED" in line or "FileFunction,Plated" in line:
                 plated = True
             continue
 

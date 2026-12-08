@@ -85,6 +85,25 @@ LAYER_ORDER: Dict[LayerType, int] = {
     LayerType.UNKNOWN:       12,
 }
 
+# Stacking order when the board is seen from below: the bottom side is
+# uppermost (silk over copper over mask over paste), the top side underneath.
+LAYER_ORDER_FROM_BOTTOM: Dict[LayerType, int] = {
+    LayerType.BOARD_OUTLINE: 0,
+    LayerType.TOP_SILK:      1,
+    LayerType.TOP_COPPER:    2,
+    LayerType.TOP_MASK:      3,
+    LayerType.TOP_PASTE:     4,
+    LayerType.INNER_COPPER:  5,
+    LayerType.INNER_PLANE:   5,
+    LayerType.MECHANICAL:    6,
+    LayerType.BOT_PASTE:     7,
+    LayerType.BOT_MASK:      8,
+    LayerType.BOT_COPPER:    9,
+    LayerType.BOT_SILK:      10,
+    LayerType.DRILL:         11,
+    LayerType.UNKNOWN:       12,
+}
+
 # File extension → LayerType (uppercase)
 EXTENSION_MAP: Dict[str, LayerType] = {
     ".GTL":  LayerType.TOP_COPPER,

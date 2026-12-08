@@ -7,10 +7,9 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QPushButton,
-    QStackedWidget, QToolBar, QProgressBar,
+    QWidget, QVBoxLayout, QLabel, QStackedWidget, QProgressBar,
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
 
 from .layer_config import (
     LayerInfo, LayerType, LAYER_DISPLAY_COLOR,
@@ -54,6 +53,8 @@ _TYPE_Z: Dict[LayerType, float] = {
 _PCB_GREEN = np.array([28, 115, 48], dtype=np.float32)   # solder-mask green
 
 _SPREAD_MAX_MM = 5.0   # Exploded-view spread slider maximum (0.1 mm steps)
+SPREAD_MAX_MM = _SPREAD_MAX_MM
+_VIEWPORT_BG = "#0e1014"   # matches the 2D canvas / app theme
 
 # Realistic Board-mode surface colours (RGB)
 _C_MASK_FR4   = np.array([ 36,  66,  50], dtype=np.float32)  # mask over bare laminate
@@ -141,6 +142,9 @@ def _board_plane(w: float, h: float, z: float, direction=(0, 0, 1)):
 
 
 class Viewer3D(QWidget):
+    mode_changed   = pyqtSignal(str)   # "board" | "exploded"
+    rotation_reset = pyqtSignal()      # camera re-based; rotation sliders → 0
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._plotter: Optional["QtInteractor"] = None
@@ -177,193 +181,87 @@ class Viewer3D(QWidget):
             layout.addWidget(lbl)
             return
 
-        layout.addWidget(self._build_toolbar())
-        layout.addWidget(self._build_rotation_bar())
-
         self._stack = QStackedWidget()
 
         # Page 0 — placeholder + progress bar
         ph_widget = QWidget()
+        ph_widget.setObjectName("viewportPlaceholder")
         ph_layout = QVBoxLayout(ph_widget)
-        ph_layout.setContentsMargins(40, 0, 40, 0)
-        self._placeholder = QLabel("Switch to this tab after loading a PCB.")
+        ph_layout.setContentsMargins(80, 0, 80, 0)
+        self._placeholder = QLabel("Open a Gerber archive to build the 3D view")
+        self._placeholder.setObjectName("placeholderText")
         self._placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._placeholder.setStyleSheet("color:#555; font-size:14px;")
         self._3d_progress = QProgressBar()
         self._3d_progress.setRange(0, 100)
         self._3d_progress.setTextVisible(True)
-        self._3d_progress.setFormat("Building 3D view… %v / %m layers")
-        self._3d_progress.setFixedHeight(20)
-        self._3d_progress.setStyleSheet(
-            "QProgressBar{background:#1a1a2a;border:none;color:#aaa;font-size:11px;}"
-            "QProgressBar::chunk{background:#2e7d32;}"
-        )
+        self._3d_progress.setFormat("Building 3D view…  %v / %m layers")
+        self._3d_progress.setFixedHeight(18)
         self._3d_progress.hide()
         ph_layout.addStretch()
         ph_layout.addWidget(self._placeholder)
-        ph_layout.addSpacing(16)
+        ph_layout.addSpacing(14)
         ph_layout.addWidget(self._3d_progress)
         ph_layout.addStretch()
         self._stack.addWidget(ph_widget)
 
         self._plotter = QtInteractor(self)
-        self._plotter.set_background("#0a0a14")
+        self._plotter.set_background(_VIEWPORT_BG)
         self._stack.addWidget(self._plotter)
         layout.addWidget(self._stack)
 
-        tip = QLabel("  Rotate: left-drag   Zoom: scroll   Pan: right-drag")
-        tip.setStyleSheet("color:#333; font-size:10px; padding:2px;")
-        layout.addWidget(tip)
+    # ── control API (driven by the inspector panel) ─────────────
 
-    # ── toolbar ────────────────────────────────
+    def mode(self) -> str:
+        return self._mode
 
-    def _build_toolbar(self) -> QToolBar:
-        tb = QToolBar()
-        tb.setMovable(False)
+    def spread(self) -> float:
+        return self._spread
 
-        self._btn_board    = self._mode_btn(tb, "Board",    "board")
-        self._btn_exploded = self._mode_btn(tb, "Exploded", "exploded")
-        self._btn_board.setChecked(True)
-        tb.addSeparator()
+    def vias_visible(self) -> bool:
+        return self._show_vias
 
-        tb.addWidget(QLabel("  Spread: "))
-        # Slider works in tenths of a millimetre: 0.1 … 5.0 mm
-        self._slider = QSlider(Qt.Orientation.Horizontal)
-        self._slider.setRange(1, int(_SPREAD_MAX_MM * 10))
-        self._slider.setSingleStep(1)
-        self._slider.setPageStep(5)
-        self._slider.setValue(int(round(self._spread * 10)))
-        self._slider.setFixedWidth(160)
-        self._slider.valueChanged.connect(self._on_spread)
-        self._spread_lbl = QLabel(f"{self._spread:.1f} mm")
-        self._spread_lbl.setStyleSheet("color:#aaa; min-width:46px;")
-        tb.addWidget(self._slider)
-        tb.addWidget(self._spread_lbl)
-        tb.addSeparator()
+    def set_mode(self, mode: str):
+        if mode == self._mode:
+            return
+        self._mode = mode
+        self.mode_changed.emit(mode)
+        if self._layer_images:
+            self._render()
 
-        for label, mode, width, tip in [
-            ("Top",    "top",    38, "Look straight down at the top side"),
-            ("Bottom", "bottom", 56, "Look straight up at the bottom side"),
-            ("Iso",    "iso",    38, "Isometric view"),
-            ("Side",   "side",   38, "Side view"),
-        ]:
-            b = QPushButton(label)
-            b.setFixedHeight(24)
-            b.setFixedWidth(width)
-            b.setToolTip(tip)
-            b.clicked.connect(lambda _, m=mode: self._set_camera(m))
-            tb.addWidget(b)
+    def set_spread(self, mm: float):
+        mm = max(0.1, min(_SPREAD_MAX_MM, float(mm)))
+        if abs(mm - self._spread) < 1e-9:
+            return
+        self._spread = mm
+        if self._layer_images and self._mode == "exploded":
+            self._render()
 
-        tb.addSeparator()
-        self._btn_vias = QPushButton("Vias")
-        self._btn_vias.setCheckable(True)
-        self._btn_vias.setChecked(True)
-        self._btn_vias.setFixedHeight(24)
-        self._btn_vias.setFixedWidth(72)
-        self._btn_vias.setText("Vias: On")
-        self._btn_vias.setToolTip("Show/hide drill holes and vias")
-        self._btn_vias.clicked.connect(self._on_via_toggle)
-        tb.addWidget(self._btn_vias)
+    def set_camera(self, view: str):
+        self._set_camera(view)
 
-        self._sync_toolbar()
-        return tb
+    def set_rotation(self, axis: str, degrees: int):
+        """Absolute slider value for axis x/y/z; applied to the camera as a delta."""
+        attr = {"x": "_rot_x", "y": "_rot_y", "z": "_rot_z"}[axis]
+        delta = degrees - getattr(self, attr)
+        setattr(self, attr, degrees)
+        if self._plotter and delta:
+            cam = self._plotter.camera
+            {"x": cam.Elevation, "y": cam.Azimuth, "z": cam.Roll}[axis](delta)
+            self._plotter.render()
 
-    def _mode_btn(self, tb, label, mode):
-        btn = QPushButton(label)
-        btn.setCheckable(True)
-        btn.setFixedHeight(24)
-        btn.clicked.connect(lambda _, m=mode: self._set_mode(m))
-        tb.addWidget(btn)
-        return btn
-
-    def _sync_toolbar(self):
-        spread = self._mode == "exploded"
-        self._slider.setVisible(spread)
-        self._spread_lbl.setVisible(spread)
-
-    def _build_rotation_bar(self) -> QWidget:
-        """Compact bar with X / Y / Z rotation sliders (delta-based)."""
-        bar = QWidget()
-        bar.setStyleSheet("background:#1a1a2a;")
-        row = QHBoxLayout(bar)
-        row.setContentsMargins(8, 2, 8, 2)
-        row.setSpacing(6)
-
-        axes = [
-            ("X", "_rot_x", "_slider_x", "_lbl_x", "Elevation — tilt up / down"),
-            ("Y", "_rot_y", "_slider_y", "_lbl_y", "Azimuth  — rotate left / right"),
-            ("Z", "_rot_z", "_slider_z", "_lbl_z", "Roll"),
-        ]
-        for axis, attr, sl_attr, lbl_attr, tip in axes:
-            lbl = QLabel(f"{axis}:")
-            lbl.setStyleSheet("color:#888; font-size:11px;")
-            lbl.setFixedWidth(16)
-            row.addWidget(lbl)
-
-            slider = QSlider(Qt.Orientation.Horizontal)
-            slider.setRange(-180, 180)
-            slider.setValue(0)
-            slider.setToolTip(tip)
-            slider.setFixedWidth(130)
-            slider.setStyleSheet(
-                "QSlider::groove:horizontal{height:4px;background:#333;border-radius:2px;}"
-                "QSlider::handle:horizontal{width:12px;height:12px;margin:-4px 0;"
-                "background:#5a8fd4;border-radius:6px;}"
-            )
-            setattr(self, sl_attr, slider)
-            row.addWidget(slider)
-
-            val_lbl = QLabel("  0°")
-            val_lbl.setStyleSheet("color:#aaa; font-size:11px; min-width:34px;")
-            setattr(self, lbl_attr, val_lbl)
-            row.addWidget(val_lbl)
-
-            # Capture loop vars in closure
-            def _handler(v, _attr=attr, _sl=slider, _lbl=val_lbl):
-                old = getattr(self, _attr)
-                delta = v - old
-                setattr(self, _attr, v)
-                _lbl.setText(f"{v:4d}°")
-                if self._plotter and delta != 0:
-                    if _attr == "_rot_x":
-                        self._plotter.camera.Elevation(delta)
-                    elif _attr == "_rot_y":
-                        self._plotter.camera.Azimuth(delta)
-                    else:
-                        self._plotter.camera.Roll(delta)
-                    self._plotter.render()
-
-            slider.valueChanged.connect(_handler)
-
-            if axis != "Z":
-                sep = QLabel("  ")
-                row.addWidget(sep)
-
-        btn_reset = QPushButton("Reset")
-        btn_reset.setFixedHeight(20)
-        btn_reset.setFixedWidth(46)
-        btn_reset.setStyleSheet("font-size:10px; padding:0;")
-        btn_reset.setToolTip("Reset all rotations to 0")
-        btn_reset.clicked.connect(self._reset_rotation)
-        row.addWidget(btn_reset)
-
-        row.addStretch()
-        return bar
-
-    def _reset_rotation(self):
-        """Reset rotation sliders and camera to isometric view."""
+    def reset_view(self):
+        """Back to the isometric view with rotations zeroed."""
         if self._plotter:
             self._plotter.view_isometric()
             self._plotter.reset_camera()
             self._plotter.render()
         self._reset_rotation_state()
 
-    def _on_via_toggle(self, checked: bool):
-        self._show_vias = checked
-        self._btn_vias.setText("Vias: On" if checked else "Vias: Off")
+    def set_vias_visible(self, visible: bool):
+        self._show_vias = visible
         if self._via_actors and self._plotter:
             for actor in self._via_actors:
-                actor.SetVisibility(checked)
+                actor.SetVisibility(visible)
             self._plotter.render()
         elif self._layer_images:
             self._render()
@@ -466,24 +364,10 @@ class Viewer3D(QWidget):
             self._plotter.clear()
             self._plotter.render()
         if hasattr(self, "_stack"):
-            self._placeholder.setText("Switch to this tab after loading a PCB.")
+            self._placeholder.setText("Open a Gerber archive to build the 3D view")
             self._stack.setCurrentIndex(0)
 
     # ── internals ──────────────────────────────
-
-    def _set_mode(self, mode: str):
-        self._mode = mode
-        self._btn_board.setChecked(mode == "board")
-        self._btn_exploded.setChecked(mode == "exploded")
-        self._sync_toolbar()
-        if self._layer_images:
-            self._render()
-
-    def _on_spread(self, v: int):
-        self._spread = v / 10.0
-        self._spread_lbl.setText(f"{self._spread:.1f} mm")
-        if self._layer_images and self._mode == "exploded":
-            self._render()
 
     def _set_camera(self, mode: str):
         if not self._plotter:
@@ -494,21 +378,12 @@ class Viewer3D(QWidget):
          "iso": self._plotter.view_isometric,
          "side": self._plotter.view_xz}[mode]()
         self._plotter.render()
-        if hasattr(self, "_slider_x"):
-            self._reset_rotation_state()
+        self._reset_rotation_state()
 
     def _reset_rotation_state(self):
-        """Silently zero the slider values and internal rotation counters."""
-        for sl, lbl, attr in [
-            (self._slider_x, self._lbl_x, "_rot_x"),
-            (self._slider_y, self._lbl_y, "_rot_y"),
-            (self._slider_z, self._lbl_z, "_rot_z"),
-        ]:
-            sl.blockSignals(True)
-            sl.setValue(0)
-            sl.blockSignals(False)
-            lbl.setText("  0°")
-            setattr(self, attr, 0)
+        """Zero the rotation counters; the inspector zeroes its sliders."""
+        self._rot_x = self._rot_y = self._rot_z = 0
+        self.rotation_reset.emit()
 
     # ── dispatch ───────────────────────────────
 
@@ -543,8 +418,7 @@ class Viewer3D(QWidget):
         self._plotter.view_isometric()
         self._plotter.reset_camera()
         self._plotter.render()
-        if hasattr(self, "_slider_x"):
-            self._reset_rotation_state()
+        self._reset_rotation_state()
 
     # ── compositing helpers ────────────────────
 
