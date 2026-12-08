@@ -5,17 +5,39 @@ import sys
 # Must be set before any Qt imports so pyvistaqt picks up PyQt6
 os.environ["QT_API"] = "pyqt6"
 
+APP_NAME = "Gerber PCB Viewer"
+APP_VERSION = "1.0.0"
+
+
+def _resource(*parts: str) -> str:
+    """Path to a bundled file, both from source and in the PyInstaller build."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, *parts)
+
 
 def main():
     from PyQt6.QtWidgets import QApplication
     from PyQt6.QtCore import QTimer
+    from PyQt6.QtGui import QIcon
+
+    if sys.platform == "win32":
+        # Own taskbar group + icon (otherwise Windows shows python.exe's)
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "GerberPCBViewer.App")
+        except Exception:
+            pass
 
     from app.window import MainWindow
     from app import render_pool
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Gerber PCB Viewer")
-    app.setApplicationVersion("1.0.0")
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    icon_path = _resource("assets", "icon.ico")
+    if os.path.isfile(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
 
     win = MainWindow()
     win.show()

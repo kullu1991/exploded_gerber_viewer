@@ -1,5 +1,30 @@
 # -*- mode: python ; coding: utf-8 -*-
+import re
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
+from PyInstaller.utils.win32.versioninfo import (
+    VSVersionInfo, FixedFileInfo, StringFileInfo, StringTable, StringStruct,
+    VarFileInfo, VarStruct,
+)
+
+# Single source of the version: APP_VERSION in main.py
+_ver = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', open('main.py', encoding='utf-8').read()).group(1)
+_vt = tuple(int(x) for x in (_ver.split('.') + ['0', '0', '0'])[:4])
+version_info = VSVersionInfo(
+    ffi=FixedFileInfo(filevers=_vt, prodvers=_vt),
+    kids=[
+        StringFileInfo([StringTable('040904B0', [
+            StringStruct('CompanyName', 'kullu1991'),
+            StringStruct('FileDescription', 'Gerber PCB Viewer'),
+            StringStruct('FileVersion', _ver),
+            StringStruct('InternalName', 'GerberViewer'),
+            StringStruct('OriginalFilename', 'GerberViewer.exe'),
+            StringStruct('ProductName', 'Gerber PCB Viewer'),
+            StringStruct('ProductVersion', _ver),
+            StringStruct('LegalCopyright', 'GNU GPL v3'),
+        ])]),
+        VarFileInfo([VarStruct('Translation', [1033, 1200])]),
+    ],
+)
 
 block_cipher = None
 
@@ -16,7 +41,8 @@ all_datas = (
     pygerber_datas +
     vtkmodules_datas +
     pyqt6_datas +
-    qtpy_datas
+    qtpy_datas +
+    [('assets/icon.ico', 'assets'), ('assets/icon.png', 'assets')]
 )
 
 vtk_bins = collect_dynamic_libs('vtkmodules')
@@ -41,6 +67,8 @@ hidden = (
         'scipy',
         'scipy.spatial',
         'scipy.spatial.transform._rotation_groups',
+        'scipy.ndimage',
+        'scipy.spatial.transform',
         'packaging',
         'packaging.version',
         'packaging.specifiers',
@@ -82,7 +110,8 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,
+    icon='assets/icon.ico',
+    version=version_info,
 )
 
 coll = COLLECT(
