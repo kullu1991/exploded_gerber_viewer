@@ -25,6 +25,7 @@ from .renderer import (
 from .view_2d import Viewer2D
 from .view_3d import Viewer3D, _layer_z  # _layer_z used by ThreeDWorker
 from .drill_parser import parse_drill_files, parse_drr, DrillHole
+from .board_shape import build_board_shape
 
 
 # ──────────────────────────────────────────────
@@ -72,8 +73,16 @@ class ThreeDWorker(QObject):
     def __init__(self, rendered: List[RenderedLayer], dpi: int):
         super().__init__()
         self._rendered  = rendered
-        self._dpi       = min(dpi, 150)  # cap texture DPI for performance
+        self._dpi       = dpi
         self._cancelled = False
+
+    # Longest texture side in pixels. Caps memory/GPU cost on large boards while
+    # letting small boards use the full requested DPI.
+    _MAX_TEX_PX = 4096
+
+    def _texture_dpi(self, gmin_x, gmax_x, gmin_y, gmax_y) -> float:
+        longest_mm = max(gmax_x - gmin_x, gmax_y - gmin_y, 1.0)
+        return min(float(self._dpi), self._MAX_TEX_PX * 25.4 / longest_mm)
 
     def cancel(self):
         self._cancelled = True
@@ -85,6 +94,7 @@ class ThreeDWorker(QObject):
 
         gmin_x, gmax_x, gmin_y, gmax_y = get_global_bbox(self._rendered)
         total = len(self._rendered)
+        tex_dpi = self._texture_dpi(gmin_x, gmax_x, gmin_y, gmax_y)
 
         # Separate counters: INNER_COPPER (G1,G2…) and INNER_PLANE (GG*) each
         # get their own sequence so z_slots stay within the correct Z range.
@@ -96,7 +106,7 @@ class ThreeDWorker(QObject):
             if self._cancelled:
                 break
             canvas = render_layer_to_canvas(
-                rl, gmin_x, gmax_x, gmin_y, gmax_y, self._dpi
+                rl, gmin_x, gmax_x, gmin_y, gmax_y, tex_dpi
             )
             if canvas.mode != "RGBA":
                 canvas = canvas.convert("RGBA")
@@ -338,6 +348,8 @@ class MainWindow(QMainWindow):
                           border-radius:3px; padding:4px 8px; }
             QPushButton:hover { background:#3a3a3a; }
             QPushButton:pressed { background:#444; }
+            QPushButton:checked { background:#2e7d32; color:#fff; border-color:#4caf50; }
+            QPushButton:checked:hover { background:#388e3c; }
             QTabWidget::pane { border:1px solid #444; }
             QTabBar::tab { background:#2d2d2d; color:#aaa; padding:6px 16px;
                            border:1px solid #444; }
@@ -560,11 +572,17 @@ class MainWindow(QMainWindow):
         gmin_x, _, gmin_y, _ = get_global_bbox(self._rendered)
         self._bbox_origin = (gmin_x, gmin_y)
 
+        # Real board outline (Edge_Cuts / .GKO / Gerber X2 Profile) + holes.
+        # Falls back to the bounding-box rectangle when there is no closed outline.
+        gmax_y = get_global_bbox(self._rendered)[3]
+        outline_paths = [l.path for l in self._layers
+                         if l.layer_type == LayerType.BOARD_OUTLINE]
+        shape = build_board_shape(outline_paths, self._drill_holes, gmin_x, gmin_y,
+                                  bsz[0], gmax_y - gmin_y)
+        self._viewer_3d.set_board_shape(shape)
+        # Holes before images, so the first render already has them
+        self._viewer_3d.set_vias(self._drill_holes or [], gmin_x, gmin_y)
         self._viewer_3d.update_layer_images(layer_images, bsz, dict(self._visible))
-
-        # Pass drill holes for via rendering
-        if self._drill_holes:
-            self._viewer_3d.set_vias(self._drill_holes, gmin_x, gmin_y)
 
         self._3d_dirty = False
 

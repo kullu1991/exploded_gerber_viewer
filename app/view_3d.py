@@ -16,6 +16,7 @@ from .layer_config import (
     LayerInfo, LayerType, LAYER_DISPLAY_COLOR,
     TOP_LAYER_TYPES, BOTTOM_LAYER_TYPES, LAYER_ORDER,
 )
+from .board_shape import BoardShape, CUT_HOLE_MIN_MM
 
 os.environ.setdefault("QT_API", "pyqt6")
 
@@ -51,6 +52,18 @@ _TYPE_Z: Dict[LayerType, float] = {
 }
 
 _PCB_GREEN = np.array([28, 115, 48], dtype=np.float32)   # solder-mask green
+
+_SPREAD_MAX_MM = 5.0   # Exploded-view spread slider maximum (0.1 mm steps)
+
+# Realistic Board-mode surface colours (RGB)
+_C_MASK_FR4   = np.array([ 36,  66,  50], dtype=np.float32)  # mask over bare laminate
+_C_MASK_CU    = np.array([ 78,  80,  58], dtype=np.float32)  # mask over copper
+_C_BARE_CU    = np.array([244, 214,  38], dtype=np.float32)  # exposed copper (ENIG)
+_C_BARE_FR4   = np.array([170, 150,  95], dtype=np.float32)  # mask opening, no copper
+_C_SILK       = np.array([240, 240, 240], dtype=np.float32)
+_C_HOLE       = np.array([ 10,  10,  20], dtype=np.float32)  # see-through hole
+_C_EDGE       = "#2a3d2c"                                    # board edge / walls
+_C_PLATING    = "#c8a83c"                                    # plated hole barrels
 
 
 def _name_to_z_slot(layer_name: str) -> float:
@@ -106,7 +119,16 @@ def _alpha_composite_rgba(layers, H: int, W: int) -> np.ndarray:
 
 def _to_texture(arr: np.ndarray) -> "pv.Texture":
     """Create a pyvista texture from an RGB or RGBA C-contiguous uint8 array."""
-    return pv.numpy_to_texture(np.ascontiguousarray(arr))
+    tex = pv.numpy_to_texture(np.ascontiguousarray(arr))
+    # Smooth sampling: linear filtering + mipmaps keep fine traces crisp when
+    # zoomed in and free of shimmer/aliasing when zoomed out.
+    try:
+        tex.SetInterpolate(True)
+        tex.SetMipmap(True)
+        tex.SetMaximumAnisotropicFiltering(16)
+    except Exception:
+        pass
+    return tex
 
 
 def _board_plane(w: float, h: float, z: float, direction=(0, 0, 1)):
@@ -126,7 +148,7 @@ class Viewer3D(QWidget):
         self._layer_images: Dict[str, tuple] = {}
         self._actors: Dict[str, object] = {}
         self._board_size_mm: Tuple[float, float] = (100.0, 80.0)
-        self._spread = 5.0
+        self._spread = 1.0          # mm between layer slots (0.1 … _SPREAD_MAX_MM)
         self._mode = "board"
         self._visible: Dict[str, bool] = {}
         # Via / drill data
@@ -134,6 +156,9 @@ class Viewer3D(QWidget):
         self._via_origin: Tuple[float, float] = (0.0, 0.0)
         self._show_vias: bool = True
         self._via_actors: list = []
+        # Real board outline (None → rectangular bounding box)
+        self._shape: Optional[BoardShape] = None
+        self._geo_cache: Optional[tuple] = None   # (key, meshes)
         # Cumulative rotation applied via sliders (degrees, delta-based)
         self._rot_x: int = 0   # elevation
         self._rot_y: int = 0   # azimuth
@@ -202,13 +227,16 @@ class Viewer3D(QWidget):
         tb.addSeparator()
 
         tb.addWidget(QLabel("  Spread: "))
+        # Slider works in tenths of a millimetre: 0.1 … 5.0 mm
         self._slider = QSlider(Qt.Orientation.Horizontal)
-        self._slider.setRange(1, 60)
-        self._slider.setValue(int(self._spread))
+        self._slider.setRange(1, int(_SPREAD_MAX_MM * 10))
+        self._slider.setSingleStep(1)
+        self._slider.setPageStep(5)
+        self._slider.setValue(int(round(self._spread * 10)))
         self._slider.setFixedWidth(160)
         self._slider.valueChanged.connect(self._on_spread)
-        self._spread_lbl = QLabel(f"{self._spread:.0f} mm")
-        self._spread_lbl.setStyleSheet("color:#aaa; min-width:38px;")
+        self._spread_lbl = QLabel(f"{self._spread:.1f} mm")
+        self._spread_lbl.setStyleSheet("color:#aaa; min-width:46px;")
         tb.addWidget(self._slider)
         tb.addWidget(self._spread_lbl)
         tb.addSeparator()
@@ -225,7 +253,8 @@ class Viewer3D(QWidget):
         self._btn_vias.setCheckable(True)
         self._btn_vias.setChecked(True)
         self._btn_vias.setFixedHeight(24)
-        self._btn_vias.setFixedWidth(40)
+        self._btn_vias.setFixedWidth(72)
+        self._btn_vias.setText("Vias: On")
         self._btn_vias.setToolTip("Show/hide drill holes and vias")
         self._btn_vias.clicked.connect(self._on_via_toggle)
         tb.addWidget(self._btn_vias)
@@ -325,6 +354,7 @@ class Viewer3D(QWidget):
 
     def _on_via_toggle(self, checked: bool):
         self._show_vias = checked
+        self._btn_vias.setText("Vias: On" if checked else "Vias: Off")
         if self._via_actors and self._plotter:
             for actor in self._via_actors:
                 actor.SetVisibility(checked)
@@ -407,9 +437,14 @@ class Viewer3D(QWidget):
         if self._layer_images and self._plotter:
             self._render()
 
+    def set_board_shape(self, shape: Optional[BoardShape]):
+        """Set the board outline + holes. Call before update_layer_images."""
+        self._shape = shape
+        self._geo_cache = None
+
     def set_vias(self, holes: list, gmin_x: float, gmin_y: float):
         """Store parsed drill holes and re-render if 3D is already built."""
-        self._via_holes = holes
+        self._via_holes = list(holes)   # copy: clear() must not empty the caller's list
         self._via_origin = (gmin_x, gmin_y)
         if self._layer_images and self._plotter:
             self._render()
@@ -419,6 +454,8 @@ class Viewer3D(QWidget):
         self._actors.clear()
         self._visible.clear()
         self._via_holes.clear()
+        self._shape = None
+        self._geo_cache = None
         if _HAS_PYVISTA and self._plotter:
             self._plotter.clear()
             self._plotter.render()
@@ -437,8 +474,8 @@ class Viewer3D(QWidget):
             self._render()
 
     def _on_spread(self, v: int):
-        self._spread = float(v)
-        self._spread_lbl.setText(f"{v} mm")
+        self._spread = v / 10.0
+        self._spread_lbl.setText(f"{self._spread:.1f} mm")
         if self._layer_images and self._mode == "exploded":
             self._render()
 
@@ -542,36 +579,154 @@ class Viewer3D(QWidget):
 
     # ── board mode ─────────────────────────────
 
+    _THICKNESS = 1.6
+
     def _render_board(self):
         w, h = self._board_size_mm
+        t = self._THICKNESS
+
+        if self._shape is None:
+            self._render_board_box(w, h, t)
+        else:
+            slab, top, bot, barrels = self._board_geometry()
+            self._plotter.add_mesh(slab, color=_C_EDGE, show_edges=False)
+            self._plotter.add_mesh(top, texture=_to_texture(self._surface_rgb("top")),
+                                   show_edges=False)
+            self._plotter.add_mesh(bot, texture=_to_texture(self._surface_rgb("bottom")),
+                                   show_edges=False)
+            if barrels is not None:
+                self._plotter.add_mesh(barrels, color=_C_PLATING, show_edges=False,
+                                       smooth_shading=True)
+
+        # Vias through the board — stand slightly proud of both faces so the
+        # barrels show on the surface instead of being buried in the substrate.
+        self._render_vias(z_bottom=-0.15, z_top=t + 0.15)
+
+    def _render_board_box(self, w, h, t):
+        """Fallback when no closed board outline was found: bounding-box slab."""
+        self._plotter.add_mesh(pv.Box(bounds=(0, w, 0, h, 0, t)),
+                               color=_C_EDGE, show_edges=False)
+        self._plotter.add_mesh(_board_plane(w, h, t + 0.02),
+                               texture=_to_texture(self._surface_rgb("top")),
+                               show_edges=False)
+        self._plotter.add_mesh(_board_plane(w, h, -0.02, direction=(0, 0, -1)),
+                               texture=_to_texture(self._surface_rgb("bottom")),
+                               show_edges=False)
+
+    # ── realistic surface ──────────────────────
+
+    def _surface_rgb(self, side: str) -> np.ndarray:
+        """Composite one side the way a fabricated board looks: laminate,
+        copper, solder mask (the mask Gerber marks the *openings*), silkscreen.
+        Hidden layers drop out, so toggling still works in Board mode."""
         H, W = self._canvas_size()
+        if side == "top":
+            cu_t, mask_t, silk_t = LayerType.TOP_COPPER, LayerType.TOP_MASK, LayerType.TOP_SILK
+        else:
+            cu_t, mask_t, silk_t = LayerType.BOT_COPPER, LayerType.BOT_MASK, LayerType.BOT_SILK
 
-        top_types = TOP_LAYER_TYPES | {LayerType.BOARD_OUTLINE}
-        bot_types  = BOTTOM_LAYER_TYPES | {LayerType.BOARD_OUTLINE}
+        def cover(ltype):
+            items = self._visible_items({ltype})
+            if not items:
+                return None
+            m = np.zeros((H, W), dtype=bool)
+            for arr, *_ in items:
+                m |= arr[:, :, 3] > 0
+            return m
 
-        top_rgb = _alpha_composite(self._visible_items(top_types),  _PCB_GREEN, H, W)
-        bot_rgb = _alpha_composite(self._visible_items(bot_types),   _PCB_GREEN, H, W)
+        copper = cover(cu_t)
+        opening = cover(mask_t)
+        silk = cover(silk_t)
+        if copper is None:
+            copper = np.zeros((H, W), dtype=bool)
+        # No visible mask layer → show the board unmasked (bare copper / FR4).
+        masked = np.zeros((H, W), dtype=bool) if opening is None else ~opening
 
-        thickness = 1.6
+        rgb = np.empty((H, W, 3), dtype=np.float32)
+        rgb[:] = _C_BARE_FR4
+        rgb[~copper & masked] = _C_MASK_FR4
+        rgb[copper & masked] = _C_MASK_CU
+        rgb[copper & ~masked] = _C_BARE_CU
+        if silk is not None:
+            rgb[silk & masked] = _C_SILK      # silkscreen is clipped by mask openings
 
-        # FR4 substrate
-        board = pv.Box(bounds=(0, w, 0, h, 0, thickness))
-        self._plotter.add_mesh(board, color="#1b5e20", show_edges=False)
+        if self._shape is not None:
+            ppm = (W - 2) / max(self._board_size_mm[0], 1e-6)
+            rgb[self._shape.hole_mask((H, W), ppm)] = _C_HOLE
+        return rgb.astype(np.uint8)
 
-        # Top face — slightly proud of the substrate
-        self._plotter.add_mesh(
-            _board_plane(w, h, thickness + 0.02),
-            texture=_to_texture(top_rgb), show_edges=False,
-        )
+    # ── board geometry from the outline ────────
 
-        # Bottom face — direction=(0,0,-1) mirrors U, matching physical flip
-        self._plotter.add_mesh(
-            _board_plane(w, h, -0.02, direction=(0, 0, -1)),
-            texture=_to_texture(bot_rgb), show_edges=False,
-        )
+    def _board_geometry(self):
+        """(slab, top face, bottom face, plated barrels) for the real outline.
 
-        # Vias through the board
-        self._render_vias(z_bottom=-0.02, z_top=thickness + 0.02)
+        The outline is rasterised on a fine grid (≤0.05 mm cells on small
+        boards) and the inside cells are extruded, so any outline — notches,
+        castellations, cut-outs, mounting holes — comes out right.
+        Cached: geometry doesn't change with layer visibility.
+        """
+        w, h = self._board_size_mm
+        t = self._THICKNESS
+        H, W = self._canvas_size()
+        key = (id(self._shape), w, h, H, W)
+        if self._geo_cache and self._geo_cache[0] == key:
+            return self._geo_cache[1]
+
+        shape = self._shape
+        cell = max(0.05, max(w, h) / 1200.0)
+        gw, gh = int(np.ceil(w / cell)), int(np.ceil(h / cell))
+        geo_shape = BoardShape(shape.loops, shape.holes, width=gw * cell, height=gh * cell)
+        # shift loops so the grid's top row lines up with y = h
+        dy = gh * cell - h
+        geo_shape.loops = [[(x, y + dy) for x, y in lp] for lp in shape.loops]
+        geo_shape.holes = [type(hh)(hh.x, hh.y + dy, hh.d, hh.plated) for hh in shape.holes]
+        inside = geo_shape.board_mask((gh, gw), 1.0 / cell)
+        # ImageData cells run x-fastest from the bottom row up.
+        cell_vals = inside[::-1, :].astype(np.uint8).ravel()
+        origin_y = -dy
+
+        def grid(nz, z0, dz):
+            g = pv.ImageData(dimensions=(gw + 1, gh + 1, nz), spacing=(cell, cell, dz),
+                             origin=(0.0, origin_y, z0))
+            g.cell_data["inside"] = cell_vals
+            return g.threshold(0.5, scalars="inside").extract_surface()
+
+        slab = grid(2, 0.0, t)
+
+        # Texture coordinates follow the layer canvas (row 0 = top, +2 px pad).
+        ppm = (W - 2) / max(w, 1e-6)
+
+        def textured_face(z):
+            f = grid(1, z, 1.0)
+            p = f.points
+            u = p[:, 0] * ppm / W
+            v = 1.0 - (h - p[:, 1]) * ppm / H
+            f.active_texture_coordinates = np.c_[u, v].astype(np.float32)
+            return f
+
+        top = textured_face(t + 0.02)
+        bot = textured_face(-0.02)
+
+        # Copper barrels for plated holes big enough to be cut (castellations,
+        # plated mounting holes) — clipped to the board so a castellation
+        # shows as a half-barrel in the board edge.
+        barrels = None
+        tubes = []
+        for hh in shape.cut_holes:
+            if not hh.plated:
+                continue
+            c = pv.Cylinder(center=(hh.x, hh.y, t / 2), direction=(0, 0, 1),
+                            radius=hh.d / 2 - 0.005, height=t + 0.04,
+                            resolution=48, capping=False).triangulate()
+            keep = shape.contains(c.cell_centers().points[:, :2])
+            if keep.any():
+                tubes.append(c.extract_cells(np.flatnonzero(keep)).extract_surface())
+        if tubes:
+            barrels = tubes[0].merge(tubes[1:]) if len(tubes) > 1 else tubes[0]
+
+        geo = (slab, top, bot, barrels)
+        self._geo_cache = (key, geo)
+        return geo
 
     # ── exploded mode ──────────────────────────
 
@@ -601,11 +756,19 @@ class Viewer3D(QWidget):
         all_z = [zk * spread for (_, zk) in groups]
         z_bottom, z_top = min(all_z), max(all_z)
         try:
-            box = pv.Box(bounds=(0, w, 0, h,
-                                 z_bottom - spread * 0.2,
-                                 z_top    + spread * 0.2))
-            self._plotter.add_mesh(box, color="#1b5e20", opacity=0.04,
-                                   show_edges=True, edge_color="#388e3c", line_width=1)
+            zb, zt = z_bottom - spread * 0.2, z_top + spread * 0.2
+            if self._shape is not None:
+                # Board outline traced at the bottom and top of the stack
+                for loop in self._shape.loops:
+                    xy = np.asarray(loop, dtype=float)
+                    for z in (zb, zt):
+                        pts = np.c_[xy, np.full(len(xy), z)]
+                        self._plotter.add_mesh(pv.lines_from_points(pts),
+                                               color="#388e3c", line_width=1)
+            else:
+                box = pv.Box(bounds=(0, w, 0, h, zb, zt))
+                self._plotter.add_mesh(box, color="#1b5e20", opacity=0.04,
+                                       show_edges=True, edge_color="#388e3c", line_width=1)
         except Exception:
             pass
 
@@ -636,6 +799,10 @@ class Viewer3D(QWidget):
             xw = hole.x_mm - gmin_x
             yw = hole.y_mm - gmin_y
             if xw < -2 or xw > w + 2 or yw < -2 or yw > h + 2:
+                continue
+            # In Board mode with a real outline, big holes are cut out of the
+            # board (and plated ones get a barrel), so no solid rod there.
+            if board_mode and self._shape is not None and hole.diameter_mm >= CUT_HOLE_MIN_MM:
                 continue
             groups[(hole.layer_from, hole.layer_to, hole.plated)].append((xw, yw, hole))
 

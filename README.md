@@ -33,7 +33,7 @@ unzip it anywhere and run **`GerberViewer.exe`**. No Python installation is need
 - **Per-layer toggle** — show or hide individual layers in real time in both 2D and 3D
 - **3D Board mode** — realistic PCB with green FR4 substrate and composited top / bottom copper, silk and mask textures
 - **3D Exploded mode** — one transparent plane per layer type, separated by an adjustable spread distance so you can see the full layer stack
-- **Spread slider** — collapse or explode the layer stack from 0 to 60 mm
+- **Spread slider** — collapse or explode the layer stack from 0.1 to 5 mm in 0.1 mm steps
 - **Camera presets** — Top, Isometric and Side view buttons
 - **Progress bars** — inside each tab and in the status bar during rendering
 - **DPI control** — 72 – 1200 DPI re-render for quality vs speed trade-off
