@@ -333,20 +333,24 @@ def analyse(layers: Sequence[LayerInfo], holes, rendered_2d: Sequence = (),
     dpi = float(dpi_2d) if reuse else target
     ppm = dpi / 25.4
 
-    steps = (0 if reuse else len(copper)) + 3
+    steps = (0 if reuse else 1) + 3
     step = 0
     copper_rl = {}
-    for l in copper:
-        if reuse:
+    if reuse:
+        for l in copper:
             copper_rl[id(l)] = by_name[l.filename]
-            continue
+    else:
         if cancelled():
             return None
         step += 1
-        progress(step, steps, f"Rasterising {l.filename} at {dpi:.0f} dpi…")
-        rl = render_layer(l, int(round(dpi)))
-        if rl is not None:
-            copper_rl[id(l)] = rl
+        progress(step, steps,
+                 f"Rasterising {len(copper)} copper layers at {dpi:.0f} dpi (in parallel)…")
+        from .render_pool import render_many
+        for l, rl in zip(copper, render_many(copper, int(round(dpi)))):
+            if rl is not None:
+                copper_rl[id(l)] = rl
+        if cancelled():
+            return None
     if not copper_rl:
         return None
 

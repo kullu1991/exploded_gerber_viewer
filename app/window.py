@@ -29,6 +29,7 @@ from .drill_parser import parse_drill_files, parse_drr, DrillHole
 from .board_shape import build_board_shape
 from .inspector import Inspector
 from .view_copper import CopperView
+from . import render_pool
 from .connectivity import analyse as analyse_connectivity
 from . import theme
 
@@ -50,22 +51,31 @@ class ConnWorker(QObject):
     def cancel(self):
         self._cancelled = True
 
+    def _emit(self, signal, *args):
+        # The window may already be gone (closed mid-analysis): stop quietly.
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            self._cancelled = True
+
     def run(self):
         layers, holes, rendered, dpi = self._args
         try:
             res = analyse_connectivity(
                 layers, holes, rendered, dpi,
                 [l.path for l in layers if l.layer_type == LayerType.BOARD_OUTLINE],
-                progress=lambda a, b, m: self.progress.emit(a, b, m),
+                progress=lambda a, b, m: self._emit(self.progress, a, b, m),
                 cancelled=lambda: self._cancelled,
             )
         except Exception as e:   # keep the UI alive whatever the artwork does
+            if self._cancelled:
+                return
             import logging
             logging.exception("Connectivity analysis failed")
-            self.failed.emit(str(e))
+            self._emit(self.failed, str(e))
             return
         if not self._cancelled:
-            self.ready.emit(res)
+            self._emit(self.ready, res)
 
 
 # ──────────────────────────────────────────────
@@ -85,19 +95,46 @@ class RenderWorker(QObject):
 
     def cancel(self):
         self._cancelled = True
+        for f in getattr(self, "_futures", []):
+            f.cancel()
+
+    def _deliver(self, info: LayerInfo, result, done: int, total: int):
+        if result is not None:
+            result.info = info            # worker processes return a copy
+            info.rendered = True
+        else:
+            info.failed = True
+        self.layer_done.emit(result)
+        self.progress.emit(done, total)
 
     def run(self):
+        """Render every layer in parallel worker processes, delivering each
+        as it completes; serial in-process fallback if no pool."""
+        from concurrent.futures import wait, FIRST_COMPLETED
         total = len(self._layers)
-        for i, info in enumerate(self._layers):
-            if self._cancelled:
-                break
-            result = render_layer(info, self._dpi)
-            if result is not None:
-                result.info.rendered = True
-            else:
-                info.failed = True
-            self.layer_done.emit(result)
-            self.progress.emit(i + 1, total)
+        futures = render_pool.submit_render(self._layers, self._dpi)
+        self._futures = futures
+        if not futures:
+            for i, info in enumerate(self._layers):
+                if self._cancelled:
+                    break
+                self._deliver(info, render_layer(info, self._dpi), i + 1, total)
+            self.finished.emit()
+            return
+
+        info_of = {f: info for f, info in zip(futures, self._layers)}
+        pending, done = set(futures), 0
+        while pending and not self._cancelled:
+            finished, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+            for f in finished:
+                info = info_of[f]
+                try:
+                    result = f.result()
+                except Exception:
+                    # worker crashed on this file → try once in-process
+                    result = render_layer(info, self._dpi)
+                done += 1
+                self._deliver(info, result, done, total)
         self.finished.emit()
 
 
@@ -319,8 +356,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
-        splitter.setSizes([250, 1000, 300])
-        self._inspector.setMinimumWidth(270)
+        splitter.setSizes([250, 1000, 310])
 
         # Status bar with embedded progress bar
         self._status = QStatusBar()
@@ -545,6 +581,10 @@ class MainWindow(QMainWindow):
             self._r_thread.wait()
         self._r_thread = None
         self._r_worker = None
+        # Parallel rendering finishes layers in any order; restore stack order
+        # (the 3D builder numbers inner layers by their position).
+        order = {l.filename: i for i, l in enumerate(self._layers)}
+        self._rendered.sort(key=lambda r: order.get(r.info.filename, 1 << 30))
         self._refresh_2d()
         self._3d_dirty = True
         self._progress.hide()

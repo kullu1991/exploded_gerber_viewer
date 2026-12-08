@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
     QSlider, QSpinBox, QCheckBox, QButtonGroup, QStackedWidget, QScrollArea,
     QSizePolicy, QFrame, QListWidget, QListWidgetItem, QComboBox, QCompleter,
 )
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal, QEvent, QTimer
 
 from .view_2d import Viewer2D
 from .view_3d import Viewer3D, SPREAD_MAX_MM
@@ -65,6 +65,46 @@ class Segmented(QFrame):
             self._buttons[key].setChecked(True)
 
 
+class ElidedLabel(QLabel):
+    """Single-line label that shortens itself with "…" instead of forcing the
+    panel wider (long file names / paths have no spaces to wrap at)."""
+
+    def __init__(self, text: str = "", mode=Qt.TextElideMode.ElideMiddle, parent=None):
+        super().__init__(parent)
+        self._full = text
+        self._mode = mode
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(10)
+        self.setText(text)
+
+    def setText(self, text: str):
+        self._full = text or ""
+        self.setToolTip(self._full if self._full else "")
+        self._refresh()
+
+    def text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._refresh()
+
+    def _refresh(self):
+        fm = self.fontMetrics()
+        super().setText(fm.elidedText(self._full, self._mode, max(10, self.width())))
+
+    def minimumSizeHint(self):
+        sh = super().minimumSizeHint()
+        sh.setWidth(10)
+        return sh
+
+
+def _elided(text: str, name: str, mode=Qt.TextElideMode.ElideMiddle) -> ElidedLabel:
+    l = ElidedLabel(text, mode)
+    l.setObjectName(name)
+    return l
+
+
 def _label(text: str, name: str = "fieldLabel") -> QLabel:
     l = QLabel(text)
     l.setObjectName(name)
@@ -116,7 +156,12 @@ class Inspector(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll = scroll
         content = QWidget()
+        self._content = content
+        # Pin the content to the visible width (incl. when the vertical
+        # scrollbar appears) so nothing is ever laid out past the right edge.
+        scroll.viewport().installEventFilter(self)
         self._col = QVBoxLayout(content)
         self._col.setContentsMargins(0, 0, 0, 0)
         self._col.setSpacing(0)
@@ -138,6 +183,7 @@ class Inspector(QWidget):
         copper.cursor_moved.connect(self._on_cu_cursor)
 
         self.set_project(None)
+        QTimer.singleShot(0, self._fit_width)
         self.set_board_info(None)
         self.set_conn_result(None)
         self.set_view_tab(0)
@@ -145,10 +191,8 @@ class Inspector(QWidget):
     # ── project ─────────────────────────────
     def _build_project(self):
         s = Section("Project")
-        self._proj_name = _label("No project open", "projectName")
-        self._proj_name.setWordWrap(True)
-        self._proj_path = _label("", "projectPath")
-        self._proj_path.setWordWrap(True)
+        self._proj_name = _elided("No project open", "projectName")
+        self._proj_path = _elided("", "projectPath", Qt.TextElideMode.ElideLeft)
         s.body.addWidget(self._proj_name)
         s.body.addWidget(self._proj_path)
 
@@ -171,12 +215,10 @@ class Inspector(QWidget):
         if path:
             self._proj_name.setText(os.path.basename(path))
             self._proj_path.setText(os.path.dirname(path))
-            self._proj_path.setToolTip(path)
             self._proj_path.show()
         else:
             self._proj_name.setText("No project open")
             self._proj_path.setText("Drop an archive anywhere in the window")
-            self._proj_path.setToolTip("")
         self._b_close.setEnabled(bool(path))
 
     # ── board info ──────────────────────────
@@ -264,7 +306,7 @@ class Inspector(QWidget):
         zr.addWidget(b_fit)
         col.addLayout(_field_row("Zoom", zoom))
 
-        self._cursor_lbl = _label("—", "monoValue")
+        self._cursor_lbl = _elided("—", "monoValue", Qt.TextElideMode.ElideRight)
         col.addLayout(_field_row("Cursor", self._cursor_lbl))
         return w
 
@@ -378,12 +420,17 @@ class Inspector(QWidget):
         self._mirror.toggled.connect(self._vcu.set_mirror_bottom)
         col.addWidget(self._mirror)
 
-        self._cu_cursor = _label("—", "monoValue")
+        self._cu_cursor = _elided("—", "monoValue", Qt.TextElideMode.ElideRight)
         col.addLayout(_field_row("Cursor", self._cu_cursor))
 
         # find a net
         self._net_combo = QComboBox()
         self._net_combo.setEditable(True)
+        # don't grow to the longest net name (would widen the whole panel)
+        self._net_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._net_combo.setMinimumContentsLength(6)
+        self._net_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._net_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._net_combo.lineEdit().setPlaceholderText("Find net…")
         self._net_combo.completer().setFilterMode(Qt.MatchFlag.MatchContains)
@@ -397,8 +444,7 @@ class Inspector(QWidget):
         cl = QVBoxLayout(card)
         cl.setContentsMargins(10, 8, 10, 10)
         cl.setSpacing(6)
-        self._net_name = _label("Nothing selected", "netName")
-        self._net_name.setWordWrap(True)
+        self._net_name = _elided("Nothing selected", "netName", Qt.TextElideMode.ElideRight)
         self._net_name.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._net_status = _label("Click copper in any panel", "hint")
         self._net_status.setWordWrap(True)
@@ -550,6 +596,17 @@ class Inspector(QWidget):
         self._net_fields["holes"].setText(str(info["holes"]))
         self._net_fields["islands"].setText(str(info["islands"]))
 
+    def eventFilter(self, obj, ev):
+        if obj is self._scroll.viewport() and ev.type() == QEvent.Type.Resize:
+            self._content.setFixedWidth(self._scroll.viewport().width())
+        return super().eventFilter(obj, ev)
+
+    def _fit_width(self):
+        """Never let the panel get narrower than its widest row needs."""
+        need = self._col.minimumSize().width()
+        sb = self._scroll.verticalScrollBar().sizeHint().width()
+        self.setMinimumWidth(max(280, need + sb + 4))
+
     def set_view_tab(self, index: int):
         self._view_stack.setCurrentIndex(index)
         self._help_stack.setCurrentIndex(index)
@@ -559,6 +616,7 @@ class Inspector(QWidget):
                 QSizePolicy.Policy.Preferred,
                 QSizePolicy.Policy.Preferred if i == index else QSizePolicy.Policy.Ignored)
         self._view_stack.adjustSize()
+        self._fit_width()
 
     def set_cursor_mm(self, xy: Optional[tuple]):
         self._cursor_lbl.setText("—" if xy is None else f"X {xy[0]:8.3f}   Y {xy[1]:8.3f} mm")

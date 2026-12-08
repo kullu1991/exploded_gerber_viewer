@@ -1,16 +1,18 @@
+import multiprocessing
 import os
 import sys
 
 # Must be set before any Qt imports so pyvistaqt picks up PyQt6
 os.environ["QT_API"] = "pyqt6"
 
-from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import Qt, QTimer
-
-from app.window import MainWindow
-
 
 def main():
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtCore import QTimer
+
+    from app.window import MainWindow
+    from app import render_pool
+
     app = QApplication(sys.argv)
     app.setApplicationName("Gerber PCB Viewer")
     app.setApplicationVersion("1.0.0")
@@ -21,6 +23,11 @@ def main():
     # hasn't processed the initial show event yet.
     QTimer.singleShot(100, win.showMaximized)
 
+    # Start the parallel render workers in the background now, so their
+    # start-up cost is paid before the user opens a file.
+    QTimer.singleShot(0, render_pool.warm_up)
+    app.aboutToQuit.connect(render_pool.shutdown)
+
     # Open an archive given on the command line ("Open with…" / drag onto the EXE).
     if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
         path = sys.argv[1]
@@ -30,4 +37,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # Needed for the render worker processes in the frozen (PyInstaller) exe.
+    multiprocessing.freeze_support()
     main()
