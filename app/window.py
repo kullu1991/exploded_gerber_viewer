@@ -28,7 +28,44 @@ from .view_3d import Viewer3D, _layer_z  # _layer_z used by ThreeDWorker
 from .drill_parser import parse_drill_files, parse_drr, DrillHole
 from .board_shape import build_board_shape
 from .inspector import Inspector
+from .view_copper import CopperView
+from .connectivity import analyse as analyse_connectivity
 from . import theme
+
+
+# ──────────────────────────────────────────────
+# Worker: copper connectivity (background)
+# ──────────────────────────────────────────────
+
+class ConnWorker(QObject):
+    progress = pyqtSignal(int, int, str)
+    ready    = pyqtSignal(object)        # ConnResult | None
+    failed   = pyqtSignal(str)
+
+    def __init__(self, layers, holes, rendered, dpi):
+        super().__init__()
+        self._args = (list(layers), list(holes), list(rendered), dpi)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        layers, holes, rendered, dpi = self._args
+        try:
+            res = analyse_connectivity(
+                layers, holes, rendered, dpi,
+                [l.path for l in layers if l.layer_type == LayerType.BOARD_OUTLINE],
+                progress=lambda a, b, m: self.progress.emit(a, b, m),
+                cancelled=lambda: self._cancelled,
+            )
+        except Exception as e:   # keep the UI alive whatever the artwork does
+            import logging
+            logging.exception("Connectivity analysis failed")
+            self.failed.emit(str(e))
+            return
+        if not self._cancelled:
+            self.ready.emit(res)
 
 
 # ──────────────────────────────────────────────
@@ -231,6 +268,12 @@ class MainWindow(QMainWindow):
         self._3d_worker: Optional[ThreeDWorker] = None
         self._3d_dirty: bool = False
 
+        # Copper connectivity thread state
+        self._cu_thread: Optional[QThread] = None
+        self._cu_worker: Optional[ConnWorker] = None
+        self._cu_dirty: bool = False
+        self._orphans: list = []    # cancelled copper workers still finishing
+
         self._build_ui()
         self._apply_dark_theme()
 
@@ -253,14 +296,19 @@ class MainWindow(QMainWindow):
         self._tabs.setDocumentMode(True)
         self._viewer_2d = Viewer2D()
         self._viewer_3d = Viewer3D()
+        self._viewer_cu = CopperView()
         self._viewer_2d.side_changed.connect(lambda _s: self._refresh_2d())
         self._viewer_2d.cursor_moved.connect(self._on_cursor)
         self._tabs.addTab(self._viewer_2d, "2D Board")
         self._tabs.addTab(self._viewer_3d, "3D View")
+        self._tabs.addTab(self._viewer_cu, "Copper Nets")
+        self._tabs.setTabToolTip(2, "All copper layers side by side; click copper to "
+                                    "trace its net and check for shorts / opens")
         self._tabs.currentChanged.connect(self._on_tab_changed)
 
         # ── right: inspector ──
-        self._inspector = Inspector(self._viewer_2d, self._viewer_3d, self._dpi)
+        self._inspector = Inspector(self._viewer_2d, self._viewer_3d, self._viewer_cu,
+                                    self._dpi)
         self._inspector.open_requested.connect(self._open_dialog)
         self._inspector.close_requested.connect(self._close_project)
         self._inspector.rerender_requested.connect(self._rerender)
@@ -294,7 +342,9 @@ class MainWindow(QMainWindow):
         for keys, slot in (
             ("Ctrl+O", self._open_dialog),
             ("Ctrl+W", self._close_project),
-            ("F",      self._viewer_2d.fit),
+            ("F",      self._fit_current),
+            ("Esc",    self._viewer_cu.clear_selection),
+            ("Ctrl+3", lambda: self._tabs.setCurrentIndex(2)),
             ("R",      self._viewer_3d.reset_view),
             ("Ctrl+1", lambda: self._tabs.setCurrentIndex(0)),
             ("Ctrl+2", lambda: self._tabs.setCurrentIndex(1)),
@@ -510,9 +560,12 @@ class MainWindow(QMainWindow):
             + (f"  ·  {failed} could not be read" if failed else "")
         )
 
-        # If user is already on the 3D tab, kick off 3D render now
+        self._cu_dirty = True
+        # If the user is already on the 3D / Copper tab, start that work now
         if self._tabs.currentIndex() == 1:
             self._start_3d_render()
+        elif self._tabs.currentIndex() == 2:
+            self._start_conn_analysis()
 
     # ── 3D render thread ───────────────────────
 
@@ -520,6 +573,74 @@ class MainWindow(QMainWindow):
         self._inspector.set_view_tab(index)
         if index == 1 and self._3d_dirty and self._rendered:
             self._start_3d_render()
+        elif index == 2 and self._cu_dirty and self._rendered:
+            self._start_conn_analysis()
+
+    def _fit_current(self):
+        {0: self._viewer_2d.fit, 1: lambda: None, 2: self._viewer_cu.fit}.get(
+            self._tabs.currentIndex(), lambda: None)()
+
+    # ── Copper connectivity thread ─────────────
+
+    def _start_conn_analysis(self):
+        if self._cu_thread and self._cu_thread.isRunning():
+            return
+        if not self._rendered:
+            return
+        self._cu_dirty = False
+        worker = ConnWorker(self._layers, self._drill_holes, self._rendered, self._dpi)
+        thread = QThread()
+        worker.moveToThread(thread)
+        worker.progress.connect(self._on_conn_progress)
+        worker.ready.connect(self._on_conn_ready)
+        worker.failed.connect(self._on_conn_failed)
+        thread.started.connect(worker.run)
+        self._cu_worker, self._cu_thread = worker, thread
+        self._viewer_cu.show_progress(0, 1, "Preparing…")
+        self._status.showMessage("Tracing copper connectivity…")
+        thread.start()
+
+    def _finish_conn_thread(self):
+        if self._cu_thread:
+            self._cu_thread.quit()
+            self._cu_thread.wait()
+        self._cu_thread = self._cu_worker = None
+        self._progress.hide()
+
+    def _on_conn_progress(self, done: int, total: int, msg: str):
+        if self._stale(self._cu_worker):
+            return
+        self._viewer_cu.show_progress(done, total, msg)
+        self._progress.setFormat("%v / %m")
+        self._progress.setRange(0, total)
+        self._progress.setValue(done)
+        self._progress.show()
+
+    def _on_conn_ready(self, res):
+        if self._stale(self._cu_worker):
+            return
+        self._finish_conn_thread()
+        self._progress.setFormat("%v / %m layers")
+        if res is None:
+            self._viewer_cu.show_message("No copper layers",
+                                         "This archive has no copper Gerbers to trace.")
+            self._inspector.set_conn_result(None)
+            return
+        self._viewer_cu.set_result(res)
+        self._inspector.set_conn_result(res)
+        ns, no = len(res.shorts), len(res.opens)
+        verdict = "no shorts or opens" if not (ns or no) else f"{ns} short(s), {no} open(s)"
+        self._status.showMessage(
+            f"Connectivity: {len(res.components)} connected pieces, "
+            f"{len(res.net_components)} named nets — {verdict}")
+
+    def _on_conn_failed(self, msg: str):
+        if self._stale(self._cu_worker):
+            return
+        self._finish_conn_thread()
+        self._progress.setFormat("%v / %m layers")
+        self._viewer_cu.show_message("Connectivity analysis failed", msg)
+        self._status.showMessage("Connectivity analysis failed")
 
     def _start_3d_render(self):
         if self._3d_thread and self._3d_thread.isRunning():
@@ -711,8 +832,11 @@ class MainWindow(QMainWindow):
         self._rendered.clear()
         self._shape = None
         self._3d_dirty = False
+        self._cu_dirty = False
         self._viewer_2d.clear()
         self._viewer_3d.clear()
+        self._viewer_cu.clear()
+        self._inspector.set_conn_result(None)
         for l in self._layers:
             l.rendered = False
             l.failed = False
@@ -732,8 +856,20 @@ class MainWindow(QMainWindow):
             if thread and thread.isRunning():
                 thread.quit()
                 thread.wait()
+        # The copper analysis can sit in one long rasterisation call; don't
+        # block the UI on it — let it finish in the background and drop the
+        # result (its signals are ignored as stale).
+        if self._cu_worker:
+            self._cu_worker.cancel()
+        if self._cu_thread and self._cu_thread.isRunning():
+            pair = (self._cu_worker, self._cu_thread)
+            self._orphans.append(pair)
+            self._cu_thread.quit()
+            self._cu_thread.finished.connect(
+                lambda p=pair: self._orphans.remove(p) if p in self._orphans else None)
         self._r_worker = self._r_thread = None
         self._3d_worker = self._3d_thread = None
+        self._cu_worker = self._cu_thread = None
 
     def _close_project(self):
         self._cancel_all()
@@ -757,6 +893,8 @@ class MainWindow(QMainWindow):
         self._inspector.set_project(None)
         self._inspector.set_board_info(None)
         self._inspector.set_cursor_mm(None)
+        self._inspector.set_conn_result(None)
+        self._cu_dirty = False
         self._layer_count.setText("")
         for row in self._layer_rows:
             self._layer_layout.removeWidget(row)
@@ -767,10 +905,13 @@ class MainWindow(QMainWindow):
         self._layer_layout.addStretch()
         self._viewer_2d.clear()
         self._viewer_3d.clear()
+        self._viewer_cu.clear()
         self._progress.hide()
 
     def closeEvent(self, event):
         self._cancel_all()
+        for _, thread in list(self._orphans):
+            thread.wait(15000)   # don't destroy a running QThread on exit
         cleanup_extraction(self._extract_dir)
         self._extract_dir = None
         super().closeEvent(event)
