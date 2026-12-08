@@ -179,6 +179,7 @@ class Inspector(QWidget):
         viewer_2d.zoom_changed.connect(self._on_zoom)
         viewer_3d.mode_changed.connect(self._on_mode)
         viewer_3d.rotation_reset.connect(self._zero_rotation)
+        viewer_3d.rotation_changed.connect(self._follow_rotation)
         copper.selection_changed.connect(self._on_net_selected)
         copper.cursor_moved.connect(self._on_cu_cursor)
 
@@ -368,8 +369,8 @@ class Inspector(QWidget):
             rr.setContentsMargins(0, 0, 0, 0)
             rr.setSpacing(8)
             sl = QSlider(Qt.Orientation.Horizontal)
-            sl.setObjectName("centered")
-            sl.setRange(-180, 180)
+            sl.setObjectName("centered")   # fills from 0° in the middle
+            sl.setRange(-179, 179)
             sl.setToolTip(tip)
             val = _label("0°", "monoValue")
             val.setFixedWidth(48)
@@ -638,6 +639,16 @@ class Inspector(QWidget):
     def _on_rotate(self, axis: str, v: int, lbl: QLabel):
         lbl.setText(f"{v}°")
         self._v3d.set_rotation(axis, v)
+
+    def _follow_rotation(self, tilt: float, turn: float, roll: float):
+        """Camera turned with the mouse: move the sliders to match. The label
+        shows the real angle even when it is outside the slider's ±179° range."""
+        for axis, v in (("x", tilt), ("y", turn), ("z", roll)):
+            sl, val = self._rot[axis]
+            sl.blockSignals(True)
+            sl.setValue(int(round(max(sl.minimum(), min(sl.maximum(), v)))))
+            sl.blockSignals(False)
+            val.setText(f"{int(round(v))}°")
 
     def _zero_rotation(self):
         for sl, val in self._rot.values():
