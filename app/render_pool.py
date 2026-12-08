@@ -21,12 +21,28 @@ log = logging.getLogger(__name__)
 _pool: Optional[ProcessPoolExecutor] = None
 
 
+# Each worker is a full Python process; more than this costs memory without
+# making a board render noticeably faster (boards rarely have > 8 big layers).
+_MAX_WORKERS = 8
+
+# Math-library thread pools inside each worker. Left alone, numpy's OpenBLAS
+# starts one thread (with its own buffers) per CPU core in *every* worker —
+# 8 workers x 20 cores = 160 threads — and runs out of memory. Workers only
+# rasterise, so one thread each is plenty.
+_THREAD_ENV = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+               "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+
+
 def worker_count() -> int:
     cpus = os.cpu_count() or 2
-    return max(1, min(cpus - 1, 12))
+    return max(1, min(cpus - 1, _MAX_WORKERS))
 
 
 def _init_worker():
+    # Runs first in each new worker, before anything imports numpy, so the
+    # math libraries start with a single thread.
+    for k in _THREAD_ENV:
+        os.environ[k] = "1"
     # Quiet, and pay the pygerber import once per worker.
     logging.getLogger().setLevel(logging.ERROR)
     try:
@@ -49,6 +65,7 @@ def get_pool() -> Optional[ProcessPoolExecutor]:
         except Exception as e:   # e.g. restricted environment
             log.warning("Process pool unavailable, rendering serially: %s", e)
             _pool = None
+
     return _pool
 
 

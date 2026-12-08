@@ -51,8 +51,8 @@ _TYPE_Z: Dict[LayerType, float] = {
 }
 
 _PCB_GREEN = np.array([28, 115, 48], dtype=np.float32)   # solder-mask green
-
 _SPREAD_MAX_MM = 5.0   # Exploded-view spread slider maximum (0.1 mm steps)
+ROTATION_MIN_DEG, ROTATION_MAX_DEG = -179, 179   # 3D tilt / turn / roll slider limits
 SPREAD_MAX_MM = _SPREAD_MAX_MM
 _VIEWPORT_BG = "#0e1014"   # matches the 2D canvas / app theme
 
@@ -144,6 +144,7 @@ def _board_plane(w: float, h: float, z: float, direction=(0, 0, 1)):
 class Viewer3D(QWidget):
     mode_changed   = pyqtSignal(str)   # "board" | "exploded"
     rotation_reset = pyqtSignal()      # camera re-based; rotation sliders → 0
+    rotation_changed = pyqtSignal(float, float, float)  # tilt, turn, roll (mouse)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -206,6 +207,12 @@ class Viewer3D(QWidget):
 
         self._plotter = QtInteractor(self)
         self._plotter.set_background(_VIEWPORT_BG)
+        # Follow mouse rotation: after every render, compare the camera with
+        # its last known orientation and report the new angles.
+        self._ref_frame: Optional[np.ndarray] = None   # camera frame at last preset
+        self._last_frame: Optional[np.ndarray] = None
+        self._applying = False
+        self._plotter.ren_win.AddObserver("EndEvent", self._on_rendered)
         self._stack.addWidget(self._plotter)
         layout.addWidget(self._stack)
 
@@ -240,14 +247,81 @@ class Viewer3D(QWidget):
         self._set_camera(view)
 
     def set_rotation(self, axis: str, degrees: int):
-        """Absolute slider value for axis x/y/z; applied to the camera as a delta."""
+        """Slider value for axis x (tilt) / y (turn) / z (roll), in degrees from
+        the last preset view. All three are applied together as an absolute
+        orientation, so the result doesn't depend on the order they were set."""
         attr = {"x": "_rot_x", "y": "_rot_y", "z": "_rot_z"}[axis]
-        delta = degrees - getattr(self, attr)
+        degrees = max(ROTATION_MIN_DEG, min(ROTATION_MAX_DEG, int(degrees)))
+        if degrees == getattr(self, attr):
+            return
         setattr(self, attr, degrees)
-        if self._plotter and delta:
-            cam = self._plotter.camera
-            {"x": cam.Elevation, "y": cam.Azimuth, "z": cam.Roll}[axis](delta)
+        self._apply_rotation()
+
+    # Camera frame = 3x3 matrix whose columns are the camera's right, up and
+    # "back" (focal point → camera) unit vectors.
+    def _camera_frame(self) -> Optional[np.ndarray]:
+        cam = self._plotter.camera
+        back = np.subtract(cam.GetPosition(), cam.GetFocalPoint())
+        n = np.linalg.norm(back)
+        if n < 1e-12:
+            return None
+        back /= n
+        up = np.asarray(cam.GetViewUp(), float)
+        up = up - back * up.dot(back)
+        n = np.linalg.norm(up)
+        if n < 1e-12:
+            return None
+        up /= n
+        return np.column_stack([np.cross(up, back), up, back])
+
+    @staticmethod
+    def _euler_matrix(tilt: float, turn: float, roll: float) -> np.ndarray:
+        from scipy.spatial.transform import Rotation
+        # turn about the view-up, tilt about the right axis (camera moves up
+        # for +tilt), roll about the line of sight
+        return Rotation.from_euler("YXZ", [turn, -tilt, roll], degrees=True).as_matrix()
+
+    def _apply_rotation(self):
+        if not self._plotter or self._ref_frame is None:
+            return
+        m = self._ref_frame @ self._euler_matrix(self._rot_x, self._rot_y, self._rot_z)
+        cam = self._plotter.camera
+        focal = np.asarray(cam.GetFocalPoint(), float)
+        dist = cam.GetDistance()
+        self._applying = True
+        try:
+            cam.SetPosition(*(focal + m[:, 2] * dist))
+            cam.SetViewUp(*m[:, 1])
+            self._plotter.renderer.ResetCameraClippingRange()
             self._plotter.render()
+        finally:
+            self._applying = False
+        self._last_frame = self._camera_frame()
+
+    def _on_rendered(self, *_):
+        """Render finished: if the user turned the camera, report its angles."""
+        if self._applying or self._ref_frame is None:
+            return
+        frame = self._camera_frame()
+        if frame is None or (self._last_frame is not None
+                             and np.allclose(frame, self._last_frame, atol=1e-6)):
+            return                                   # pan / zoom only
+        self._last_frame = frame
+        from scipy.spatial.transform import Rotation
+        q = self._ref_frame.T @ frame
+        turn, neg_tilt, roll = Rotation.from_matrix(q).as_euler("YXZ", degrees=True)
+        tilt = -neg_tilt
+        # Two angle triples give the same orientation; keep the one nearest
+        # to where the sliders are, so they move smoothly (and tilt can pass 90°).
+        def wrap(a):
+            return (a + 180.0) % 360.0 - 180.0
+        cands = [(tilt, turn, roll),
+                 (wrap(180.0 - tilt), wrap(turn + 180.0), wrap(roll + 180.0))]
+        cur = (self._rot_x, self._rot_y, self._rot_z)
+        tilt, turn, roll = min(cands, key=lambda c: sum(abs(wrap(a - b)) for a, b in zip(c, cur)))
+        self._rot_x, self._rot_y, self._rot_z = (int(round(tilt)), int(round(turn)),
+                                                 int(round(roll)))
+        self.rotation_changed.emit(tilt, turn, roll)
 
     def reset_view(self):
         """Back to the isometric view with rotations zeroed."""
@@ -381,8 +455,11 @@ class Viewer3D(QWidget):
         self._reset_rotation_state()
 
     def _reset_rotation_state(self):
-        """Zero the rotation counters; the inspector zeroes its sliders."""
+        """New preset view becomes the 0° reference; the inspector zeroes its sliders."""
         self._rot_x = self._rot_y = self._rot_z = 0
+        if self._plotter:
+            self._ref_frame = self._camera_frame()
+            self._last_frame = self._ref_frame
         self.rotation_reset.emit()
 
     # ── dispatch ───────────────────────────────
