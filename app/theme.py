@@ -118,6 +118,27 @@ QTabBar::tab {{
 QTabBar::tab:hover    {{ color: {TEXT}; }}
 QTabBar::tab:selected {{ color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
 
+/* copper nets view */
+#copperGrid {{ background: {BG_APP}; }}
+#copperPanel {{ background: {BG_VIEWPORT}; border: 1px solid {BORDER_SOFT}; border-radius: 6px; }}
+#copperPanelHeader {{ background: {BG_PANEL}; border-bottom: 1px solid {BORDER_SOFT};
+                      border-top-left-radius: 6px; border-top-right-radius: 6px; }}
+#copperPanelTitle {{ font-weight: 600; background: transparent; }}
+#copperPanelNote  {{ color: {TEXT_MUTED}; font-size: 8pt; background: transparent; }}
+#netName   {{ font-size: 11pt; font-weight: 600; font-family: "Cascadia Mono", "Consolas", monospace; }}
+#statusOk    {{ color: #7fd18b; font-weight: 600; }}
+#statusShort {{ color: #ff6b6b; font-weight: 600; }}
+#statusOpen  {{ color: #ffa64d; font-weight: 600; }}
+#statusInfo  {{ color: {TEXT_MUTED}; font-weight: 600; }}
+QListWidget {{ background: {BG_RAISED}; border: 1px solid {BORDER}; border-radius: 4px; outline: none; }}
+QListWidget::item {{ padding: 5px 6px; border-bottom: 1px solid {BORDER_SOFT}; }}
+QListWidget::item:selected {{ background: {ACCENT_DIM}; color: #ffffff; }}
+QListWidget::item:hover {{ background: {BG_HOVER}; }}
+QComboBox {{ background: {BG_RAISED}; border: 1px solid {BORDER}; border-radius: 4px; padding: 3px 6px; }}
+QComboBox:focus {{ border-color: {ACCENT}; }}
+QComboBox QAbstractItemView {{ background: {BG_RAISED}; border: 1px solid {BORDER};
+                               selection-background-color: {ACCENT}; }}
+
 #viewportPlaceholder {{ background: {BG_VIEWPORT}; }}
 #placeholderTitle {{ color: {TEXT_MUTED}; font-size: 13pt; font-weight: 600; background: transparent; }}
 #placeholderText  {{ color: {TEXT_FAINT}; font-size: 9pt; background: transparent; }}

@@ -34,6 +34,8 @@ unzip it anywhere and run **`GerberViewer.exe`**. No Python installation is need
 - **Per-layer toggle and colour** — show, hide or recolour individual layers in both 2D and 3D
 - **3D Board mode** — the real board outline (cut-outs, mounting holes, castellations) with a realistic mask / copper / silkscreen finish
 - **3D Exploded mode** — one plane per layer type, separated by a 0.1 – 5 mm spread
+- **Copper Nets view** — every copper layer in its own panel (top with top silk, bottom with bottom silk, board outline on all), pan / zoom locked together. Click copper to light up its *physically connected* net on every layer — traced from the copper artwork and plated holes, not from CAD net names
+- **Connectivity check** — compares the traced copper with the Gerber X2 net names and lists every **short** (copper joining two nets) and **open** (a net split into separate pieces); click an entry to jump to it
 - **Camera presets** — Top, Bottom, Isometric and Side, plus tilt / turn / roll sliders
 - **Board info** — size, area, outline detection, copper layer count, hole counts (PTH / NPTH) and drill range
 - **Resolution control** — 72 – 1200 dpi re-render for quality vs speed
@@ -88,8 +90,9 @@ or from the terminal:
 | Shortcut | Action |
 |---|---|
 | `Ctrl+O` / `Ctrl+W` | Open / close a project |
-| `Ctrl+1` / `Ctrl+2` | 2D / 3D tab |
-| `F` | Fit the 2D view |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | 2D / 3D / Copper Nets tab |
+| `F` | Fit the 2D or Copper Nets view |
+| `Esc` | Clear the net highlight |
 | `R` | Reset the 3D view |
 
 ---
@@ -110,9 +113,11 @@ exploded_gerber_viewer/
     ├── renderer.py       # Gerber → PIL images, global-bbox compositing
     ├── gerber_fix.py     # Expands aperture-macro pads for the rasteriser
     ├── board_shape.py    # Board outline + holes from the profile layer
+    ├── connectivity.py   # Copper net tracing, short / open detection
     ├── drill_parser.py   # Excellon drill files / Altium DRR
     ├── view_2d.py        # 2D render surface (zoom / pan / cursor)
     ├── view_3d.py        # 3D viewer (pyvistaqt) — Board and Exploded modes
+    ├── view_copper.py    # Copper Nets view: synced per-layer panels, net highlight
     ├── inspector.py      # Right-hand panel: project, board info, view, render
     ├── theme.py          # Dark theme palette and stylesheet
     └── window.py         # Main window, three-pane layout, render workers
