@@ -132,8 +132,15 @@ def composite_layers(
     color_overrides: Optional[Dict[str, Tuple[int, int, int]]] = None,
     bbox: Optional[Tuple[float, float, float, float]] = None,
     from_bottom: bool = False,
+    opacity: Optional[Dict[str, float]] = None,
+    xray: bool = False,
 ) -> Image.Image:
     """Composite all visible rendered layers into one RGBA image.
+
+    *opacity* (filename → 0…1) fades individual layers.
+    *xray* draws every layer as crisp outlines over a faint fill, so each
+    layer's pads, tracks and pour edges stay readable through all the
+    layers stacked above it.
 
     *bbox* (min_x, max_x, min_y, max_y) fixes the canvas extent; by default it
     is the union of the visible layers' extents.
@@ -177,9 +184,41 @@ def composite_layers(
         # Apply per-layer color override if set
         if color_overrides and rl.info.filename in color_overrides:
             img = recolor_image(img, *color_overrides[rl.info.filename])
+        op = 1.0 if opacity is None else float(opacity.get(rl.info.filename, 1.0))
+        if op <= 0.0:
+            continue
+        if xray:
+            alpha = _xray_alpha(rl)
+            img = img.copy()
+            img.putalpha(alpha if op >= 0.999 else
+                         alpha.point(lambda v, k=op: int(v * k + 0.5)))
+        elif op < 0.999:
+            img = img.copy()
+            img.putalpha(img.getchannel("A").point(lambda v, k=op: int(v * k + 0.5)))
         canvas.paste(img, (off_x, off_y), img)
 
     return canvas
+
+
+XRAY_FILL = 0.16       # fill strength inside the outlines in X-ray mode
+
+
+def _xray_alpha(rl: RenderedLayer) -> Image.Image:
+    """X-ray alpha for a layer: a 2-px outline at full strength over a faint
+    fill. Cached on the layer (the render doesn't change; recolouring keeps
+    the alpha)."""
+    cached = getattr(rl, "_xray_cache", None)
+    if cached is not None and cached[0] is rl.image:
+        return cached[1]
+    from PIL import ImageChops, ImageFilter
+    img = rl.image if rl.image.mode == "RGBA" else rl.image.convert("RGBA")
+    solid = img.getchannel("A").point(lambda v: 255 if v >= 64 else 0)
+    edge = ImageChops.subtract(solid.filter(ImageFilter.MaxFilter(3)),
+                               solid.filter(ImageFilter.MinFilter(3)))
+    fill = solid.point(lambda v: int(v * XRAY_FILL))
+    out = ImageChops.lighter(edge, fill)
+    rl._xray_cache = (rl.image, out)
+    return out
 
 
 def draw_drill_holes(
@@ -188,8 +227,10 @@ def draw_drill_holes(
     gmin_x: float, gmax_x: float,
     gmin_y: float, gmax_y: float,
     dpi: int,
+    outline_only: bool = False,
 ) -> Image.Image:
-    """Overlay drill holes as filled circles on a composite image."""
+    """Overlay drill holes as filled circles on a composite image
+    (rings only with *outline_only*, so layers show through in X-ray)."""
     from PIL import ImageDraw
     px_per_mm = dpi / 25.4
     img = image.copy()
@@ -201,7 +242,8 @@ def draw_drill_holes(
         r = max(1, int(h.diameter_mm / 2 * px_per_mm))
         fill    = (50, 50, 50, 255) if h.plated else (30, 30, 30, 255)
         outline = (200, 180, 80, 255) if h.plated else (160, 160, 160, 255)
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=fill, outline=outline, width=max(1, r // 4))
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=None if outline_only else fill,
+                     outline=outline, width=max(1, r // 4))
 
     return img
 

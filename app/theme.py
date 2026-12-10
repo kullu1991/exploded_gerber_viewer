@@ -104,6 +104,11 @@ QSlider::handle:horizontal {{
     background: #e9edf3; border: 2px solid {ACCENT};
 }}
 QSlider::handle:horizontal:disabled {{ background: {TEXT_FAINT}; border-color: {BORDER}; }}
+/* layer-row opacity: slim */
+QSlider#opacity::groove:horizontal {{ height: 2px; }}
+QSlider#opacity::handle:horizontal {{
+    width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; border-width: 1px;
+}}
 /* bipolar sliders (−180…180): no fill from the left */
 QSlider#centered::sub-page:horizontal {{ background: {BORDER}; }}
 

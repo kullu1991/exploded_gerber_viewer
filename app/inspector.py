@@ -71,6 +71,16 @@ def _draw_icon(kind: str, color: str, size: int = 18) -> QPixmap:
     elif kind == "close":                       # ×
         p.drawLine(QPointF(5, 5), QPointF(13, 13))
         p.drawLine(QPointF(13, 5), QPointF(5, 13))
+    elif kind == "import":                      # arrow into a tray
+        p.drawLine(QPointF(9, 2.5), QPointF(9, 11))
+        p.drawLine(QPointF(5.5, 7.5), QPointF(9, 11))
+        p.drawLine(QPointF(12.5, 7.5), QPointF(9, 11))
+        tray = QPainterPath()
+        tray.moveTo(2.5, 11.5)
+        tray.lineTo(2.5, 15.0)
+        tray.lineTo(15.5, 15.0)
+        tray.lineTo(15.5, 11.5)
+        p.drawPath(tray)
     p.end()
     pm.setDevicePixelRatio(scale)
     return pm
@@ -184,6 +194,13 @@ class Inspector(QWidget):
     open_requested     = pyqtSignal()
     close_requested    = pyqtSignal()
     rerender_requested = pyqtSignal(int)        # dpi
+    xray_changed       = pyqtSignal(bool)
+    parts_import_requested = pyqtSignal()
+    parts_clear_requested  = pyqtSignal()
+    parts_options_changed  = pyqtSignal()       # show / labels / other side
+    part_find_requested    = pyqtSignal(str)    # reference designator
+    selection_zoom_requested  = pyqtSignal()
+    selection_clear_requested = pyqtSignal()
 
     def __init__(self, viewer_2d: Viewer2D, viewer_3d: Viewer3D, copper: CopperView,
                  dpi: int, parent=None):
@@ -227,6 +244,7 @@ class Inspector(QWidget):
 
         self._build_project()
         self._build_board()
+        self._build_parts()
         self._build_view()
         self._build_render(dpi)
         self._build_help()
@@ -243,6 +261,8 @@ class Inspector(QWidget):
         QTimer.singleShot(0, self._fit_width)
         self.set_board_info(None)
         self.set_conn_result(None)
+        self.set_parts(None)
+        self.set_selection(None)
         self.set_view_tab(0)
 
     # ── project ─────────────────────────────
@@ -317,6 +337,103 @@ class Inspector(QWidget):
                 lbl.style().unpolish(lbl)
                 lbl.style().polish(lbl)
 
+    # ── parts (pick-and-place) ──────────────
+    def _build_parts(self):
+        s = Section("Parts")
+        self._parts_name = _elided("No placement file", "projectName")
+        self._parts_counts = _elided("Import a pick-and-place / centroid file", "projectPath",
+                                     Qt.TextElideMode.ElideRight)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        text.addWidget(self._parts_name)
+        text.addWidget(self._parts_counts)
+        self._b_parts_import = _icon_button(
+            "import", "Import a pick-and-place / centroid / XY file (KiCad, Altium, "
+                      "EasyEDA / JLCPCB, Eagle …). You can also drop it on the window.")
+        self._b_parts_import.clicked.connect(self.parts_import_requested)
+        self._b_parts_clear = _icon_button("close", "Remove the placement file", hover=theme.DANGER)
+        self._b_parts_clear.clicked.connect(self.parts_clear_requested)
+        row = QHBoxLayout()
+        row.setSpacing(2)
+        row.addLayout(text, 1)
+        row.addWidget(self._b_parts_import, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self._b_parts_clear, 0, Qt.AlignmentFlag.AlignVCenter)
+        s.body.addLayout(row)
+
+        self._parts_show = QCheckBox("Show parts  (P)")
+        self._parts_show.setChecked(True)
+        self._parts_show.setToolTip("Part outlines in 2D, boxes in 3D")
+        self._parts_labels = QCheckBox("Reference labels")
+        self._parts_labels.setChecked(True)
+        self._parts_other = QCheckBox("Other side too (dashed)")
+        self._parts_other.setToolTip("Also outline the parts on the far side of the board")
+        for cb in (self._parts_show, self._parts_labels, self._parts_other):
+            cb.toggled.connect(lambda _v: self.parts_options_changed.emit())
+            s.body.addWidget(cb)
+
+        self._part_combo = QComboBox()
+        self._part_combo.setEditable(True)
+        self._part_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._part_combo.setMinimumContentsLength(6)
+        self._part_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._part_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._part_combo.lineEdit().setPlaceholderText("Find part, e.g. R12…")
+        self._part_combo.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        self._part_combo.completer().setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self._part_combo.completer().setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._part_combo.textActivated.connect(
+            lambda t: self.part_find_requested.emit(t.split("  ")[0].strip()))
+        s.body.addLayout(_field_row("Find", self._part_combo))
+
+        self._parts_hint = _label("", "hint")
+        self._parts_hint.setWordWrap(True)
+        s.body.addWidget(self._parts_hint)
+        self._parts_section = s
+        self._col.addWidget(s)
+
+    def set_parts_enabled(self, on: bool):
+        """Import is possible once a board is open."""
+        self._b_parts_import.setEnabled(on)
+
+    def set_parts(self, pl):
+        """Show a placement.Placement (or None)."""
+        has = pl is not None and bool(pl.parts)
+        self._b_parts_clear.setEnabled(has and pl.sources != ["Gerber X2 pad attributes"])
+        for w in (self._parts_show, self._parts_labels, self._parts_other, self._part_combo):
+            w.setEnabled(has)
+        self._part_combo.blockSignals(True)
+        self._part_combo.clear()
+        if not has:
+            self._parts_name.setText("No placement file")
+            self._parts_counts.setText("Import a pick-and-place / centroid file")
+            self._parts_hint.setText("")
+            self._part_combo.blockSignals(False)
+            return
+        self._parts_name.setText(", ".join(pl.sources))
+        self._parts_counts.setText(f"{len(pl.parts)} parts  ·  {pl.count('top')} top  ·  "
+                                   f"{pl.count('bottom')} bottom")
+        self._part_combo.addItems([f"{p.ref}  {p.value}".rstrip() for p in pl.parts])
+        self._part_combo.setCurrentIndex(-1)
+        self._part_combo.blockSignals(False)
+        hint = []
+        if pl.alignment:
+            hint.append("Aligned: " + pl.alignment + ".")
+        if pl.sources == ["Gerber X2 pad attributes"]:
+            hint.append("No placement file found; parts come from the pad attributes in "
+                        "the Gerbers. Import one for values, packages and rotation.")
+        hint += pl.warnings
+        self._parts_hint.setText("  ".join(hint))
+
+    def parts_options(self) -> Dict[str, bool]:
+        return {"show": self._parts_show.isChecked(),
+                "labels": self._parts_labels.isChecked(),
+                "other": self._parts_other.isChecked()}
+
+    def toggle_parts(self):
+        if self._parts_show.isEnabled():
+            self._parts_show.toggle()
+
     # ── view controls (per tab) ─────────────
     def _build_view(self):
         s = Section("View")
@@ -366,7 +483,81 @@ class Inspector(QWidget):
 
         self._cursor_lbl = _elided("—", "monoValue", Qt.TextElideMode.ElideRight)
         col.addLayout(_field_row("Cursor", self._cursor_lbl))
+
+        self._look = Segmented([
+            ("normal", "Normal", "Layers stacked as on the board"),
+            ("xray", "X-ray", "See through every layer: layers blend, overlaps mix colours, "
+                              "holes show as rings (X)"),
+        ], "normal")
+        self._look.changed.connect(lambda k: self.xray_changed.emit(k == "xray"))
+        col.addLayout(_field_row("Look", self._look))
+
+        # selection card (click on the board)
+        card = QFrame()
+        card.setObjectName("segmented")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(10, 8, 10, 10)
+        cl.setSpacing(6)
+        self._sel_title = _elided("Nothing selected", "netName", Qt.TextElideMode.ElideRight)
+        self._sel_title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._sel_sub = _elided("Click a pad, track, part or hole on the board", "hint",
+                                Qt.TextElideMode.ElideRight)
+        cl.addWidget(self._sel_title)
+        cl.addWidget(self._sel_sub)
+        self._sel_grid = QGridLayout()
+        self._sel_grid.setHorizontalSpacing(10)
+        self._sel_grid.setVerticalSpacing(4)
+        self._sel_grid.setColumnStretch(1, 1)
+        cl.addLayout(self._sel_grid)
+        br = QHBoxLayout()
+        br.setSpacing(6)
+        self._b_sel_zoom = QPushButton("Zoom to")
+        self._b_sel_zoom.clicked.connect(self.selection_zoom_requested)
+        b_clear = QPushButton("Clear")
+        b_clear.setToolTip("Clear the selection (Esc)")
+        b_clear.clicked.connect(self.selection_clear_requested)
+        br.addWidget(self._b_sel_zoom, 1)
+        br.addWidget(b_clear, 1)
+        cl.addLayout(br)
+        col.addWidget(card)
+        col.addStretch(1)
         return w
+
+    def set_xray(self, on: bool):
+        self._look.set_current("xray" if on else "normal")
+
+    def set_selection(self, sel: Optional[dict]):
+        """sel: {"title", "subtitle", "sections": [(heading, [(label, value)])]}"""
+        while self._sel_grid.count():
+            it = self._sel_grid.takeAt(0)
+            wdg = it.widget()
+            if wdg is not None:
+                wdg.hide()                     # gone now, not at the next event loop
+                wdg.setParent(None)
+                wdg.deleteLater()
+        self._b_sel_zoom.setEnabled(sel is not None)
+        if sel is None:
+            self._sel_title.setText("Nothing selected")
+            self._sel_sub.setText("Click a pad, track, part or hole on the board")
+            return
+        self._sel_title.setText(sel.get("title", ""))
+        self._sel_sub.setText(sel.get("subtitle", ""))
+        r = 0
+        for heading, rows in sel.get("sections", []):
+            if heading:
+                h = _label(heading.upper(), "sectionTitle")
+                self._sel_grid.addWidget(h, r, 0, 1, 2)
+                r += 1
+            for k, v in rows:
+                kl = _label(k)
+                kl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+                vl = _label(v, "monoValue")
+                vl.setWordWrap(True)
+                vl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                vl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                self._sel_grid.addWidget(kl, r, 0, Qt.AlignmentFlag.AlignTop)
+                self._sel_grid.addWidget(vl, r, 1)
+                r += 1
 
     def _build_view_3d(self) -> QWidget:
         w = QWidget()
@@ -777,7 +968,9 @@ class Inspector(QWidget):
         s = Section("Navigation")
         self._help_stack = QStackedWidget()
         for text in (
-            "Drag  —  pan\nScroll  —  zoom at cursor\nF  —  fit to view",
+            "Drag  —  pan\nScroll  —  zoom at cursor\nF  —  fit to view\n"
+            "Click  —  inspect the pad / track / part / hole under the cursor\n"
+            "Esc  —  clear selection\nX  —  X-ray\nP  —  show / hide parts",
             "Left-drag  —  rotate\nRight-drag / Shift-drag  —  pan\nScroll  —  zoom\nR  —  reset view",
             "Click copper  —  highlight its connected net on every layer\n"
             "Drag  —  pan (all panels move together)\nScroll  —  zoom\nEsc  —  clear highlight\n\n"

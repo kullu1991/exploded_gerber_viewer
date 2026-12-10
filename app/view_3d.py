@@ -178,6 +178,13 @@ class Viewer3D(QWidget):
         # Real board outline (None → rectangular bounding box)
         self._shape: Optional[BoardShape] = None
         self._geo_cache: Optional[tuple] = None   # (key, meshes)
+        # Per-layer opacity (filename → 0…1), applied in Exploded mode
+        self._opacity: Dict[str, float] = {}
+        # Placed parts drawn as simple boxes
+        self._parts: list = []
+        self._parts_origin: Tuple[float, float] = (0.0, 0.0)
+        self._show_parts: bool = True
+        self._part_actors: list = []
         # Absolute camera angles in degrees (see CAMERA_PRESETS); Top = 0, 0, 0
         self._rot_x: float = 0.0   # tilt
         self._rot_y: float = 0.0   # turn
@@ -427,6 +434,102 @@ class Viewer3D(QWidget):
         elif self._layer_images:
             self._stack.setCurrentIndex(1)
 
+    def set_layer_opacity(self, filename: str, opacity: float):
+        """Fade one layer (Exploded mode: Board mode shows the finished board)."""
+        self._opacity[filename] = max(0.0, min(1.0, float(opacity)))
+        if not self._layer_images or not self._plotter or self._mode != "exploded":
+            return
+        key = self._group_key_of(filename)
+        actor = self._actors.get(key)
+        groups = self._type_groups()
+        items = next((v for (lt, zk), v in groups.items()
+                      if f"{lt.value}|{zk:.2f}" == key), None)
+        if actor is None or items is None:
+            return
+        H, W = self._canvas_size()
+        actor.SetTexture(_to_texture(_alpha_composite_rgba(self._faded(items), H, W)))
+        self._plotter.render()
+
+    def _group_key_of(self, filename: str) -> Optional[str]:
+        if filename not in self._layer_images:
+            return None
+        _, info, z = self._layer_images[filename]
+        if info.layer_type == LayerType.INNER_COPPER:
+            zk = round(z, 2)
+        elif info.layer_type == LayerType.INNER_PLANE:
+            zk = _IP_BASE
+        else:
+            zk = _TYPE_Z.get(info.layer_type, 11)
+        return f"{info.layer_type.value}|{zk:.2f}"
+
+    def _faded(self, items):
+        """Items with each layer's alpha scaled by its opacity."""
+        out = []
+        for arr, info, z in items:
+            op = self._opacity.get(info.filename, 1.0)
+            if op < 0.999:
+                arr = arr.copy()
+                arr[:, :, 3] = (arr[:, :, 3].astype(np.float32) * op).astype(np.uint8)
+            out.append((arr, info, z))
+        return out
+
+    # ── parts ──────────────────────────────────
+    def set_parts(self, parts: list, gmin_x: float, gmin_y: float,
+                  visible: Optional[bool] = None, render: bool = True):
+        """Placed parts (placement.Part) to draw as boxes on the board.
+        render=False only stores them (the next full render draws them)."""
+        self._parts = list(parts or [])
+        self._parts_origin = (gmin_x, gmin_y)
+        if visible is not None:
+            self._show_parts = visible
+        if render and self._layer_images and self._plotter:
+            self._render()
+
+    def set_parts_visible(self, visible: bool):
+        self._show_parts = visible
+        if self._part_actors and self._plotter:
+            for a in self._part_actors:
+                a.SetVisibility(visible)
+            self._plotter.render()
+        elif visible and self._parts and self._layer_images and self._plotter:
+            self._render()
+
+    # body colours by reference prefix
+    _PART_COLORS = {
+        "C": "#c9a66b", "R": "#1e1e1e", "L": "#3a3a3a", "D": "#2a2a2a", "LED": "#ecebe0",
+        "U": "#1b1b1b", "IC": "#1b1b1b", "Q": "#1b1b1b", "J": "#e4e4e4", "P": "#e4e4e4",
+        "CN": "#e4e4e4", "USB": "#c0c0c0", "Y": "#b8b8b8", "X": "#b8b8b8", "SW": "#2b2b2b",
+        "BZ": "#151515", "BT": "#a0a0a0", "ANT": "#202020", "F": "#d0c090",
+    }
+
+    def _render_parts(self, z_top: float, z_bottom: float):
+        """Boxes standing on the top face (z_top, upwards) and hanging under
+        the bottom face (z_bottom, downwards), one merged mesh per colour."""
+        self._part_actors.clear()
+        if not self._parts:
+            return
+        gx, gy = self._parts_origin
+        by_color: Dict[str, list] = defaultdict(list)
+        for p in self._parts:
+            if p.height <= 0.0:
+                continue
+            prefix = re.match(r"[A-Za-z]*", p.ref).group(0).upper()
+            color = self._PART_COLORS.get(prefix, self._PART_COLORS.get(prefix[:1], "#2a2a2a"))
+            h = p.height
+            z0 = z_top if p.side == "top" else z_bottom - h
+            cx, cy = p.cx - gx, p.cy - gy
+            box = pv.Cube(center=(cx, cy, z0 + h / 2), x_length=max(0.1, p.body_w),
+                          y_length=max(0.1, p.body_h), z_length=h)
+            if p.angle:
+                box = box.rotate_z(p.angle, point=(cx, cy, 0.0), inplace=False)
+            by_color[color].append(box)
+        for color, boxes in by_color.items():
+            merged = boxes[0].merge(boxes[1:]) if len(boxes) > 1 else boxes[0]
+            actor = self._plotter.add_mesh(merged, color=color, show_edges=False,
+                                           smooth_shading=False, specular=0.3)
+            actor.SetVisibility(self._show_parts)
+            self._part_actors.append(actor)
+
     def update_layer_color(self, filename: str, r: int, g: int, b: int):
         """Recolor a layer's stored RGBA array and re-render the scene."""
         if filename not in self._layer_images:
@@ -458,6 +561,9 @@ class Viewer3D(QWidget):
         self._actors.clear()
         self._visible.clear()
         self._via_holes.clear()
+        self._parts = []
+        self._part_actors.clear()
+        self._opacity.clear()
         self._shape = None
         self._geo_cache = None
         if _HAS_PYVISTA and self._plotter:
@@ -485,6 +591,7 @@ class Viewer3D(QWidget):
         self._plotter.clear()
         self._actors.clear()
         self._via_actors.clear()
+        self._part_actors.clear()
 
         # Depth peeling lets RGBA textures render correctly in Exploded mode.
         # Use pyvista's high-level API which is safer than direct VTK calls.
@@ -572,6 +679,7 @@ class Viewer3D(QWidget):
         # Vias through the board — stand slightly proud of both faces so the
         # barrels show on the surface instead of being buried in the substrate.
         self._render_vias(z_bottom=-0.15, z_top=t + 0.15)
+        self._render_parts(z_top=t + 0.02, z_bottom=-0.02)
 
     def _render_board_box(self, w, h, t):
         """Fallback when no closed board outline was found: bounding-box slab."""
@@ -714,7 +822,7 @@ class Viewer3D(QWidget):
             groups.items(), key=lambda kv: kv[0][1]   # sort by z_slot_key
         ):
             z_pos     = z_slot_key * spread
-            comp_rgba = _alpha_composite_rgba(items, H, W)
+            comp_rgba = _alpha_composite_rgba(self._faded(items), H, W)
             plane     = _board_plane(w, h, z_pos)
             actor     = self._plotter.add_mesh(
                 plane, texture=_to_texture(comp_rgba), show_edges=False, opacity=1.0,
@@ -744,6 +852,7 @@ class Viewer3D(QWidget):
             pass
 
         self._render_vias(z_bottom=z_bottom, z_top=z_top)
+        self._render_parts(z_top=z_top + spread * 0.25, z_bottom=z_bottom - spread * 0.25)
 
     def _render_vias(self, z_bottom: float, z_top: float):
         """Draw drill holes as cylinders, each spanning only its own layer pair.
