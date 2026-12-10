@@ -6,7 +6,7 @@ import sys
 os.environ["QT_API"] = "pyqt6"
 
 APP_NAME = "Gerber PCB Viewer"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 
 def _resource(*parts: str) -> str:
