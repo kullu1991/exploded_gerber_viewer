@@ -5,16 +5,16 @@ from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QSplitter,
     QTabWidget, QLabel, QCheckBox, QPushButton, QFileDialog,
     QGroupBox, QSpinBox, QStatusBar, QScrollArea, QMessageBox,
-    QProgressBar, QStackedWidget,
+    QProgressBar, QStackedWidget, QSlider,
 )
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QShortcut, QKeySequence
-from PyQt6.QtCore import Qt, QThread, QObject, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QObject, pyqtSignal, QTimer
 
 import numpy as np
 from PIL import Image
 
 from .layer_config import (
-    LayerInfo, LayerType, LAYER_DISPLAY_COLOR, LAYER_ORDER,
+    LayerInfo, LayerType, LAYER_DISPLAY_COLOR, LAYER_ORDER, LAYER_ORDER_FROM_BOTTOM,
     TOP_LAYER_TYPES, BOTTOM_LAYER_TYPES,
 )
 from .extractor import extract_archive, discover_layers, cleanup_extraction
@@ -32,6 +32,8 @@ from .view_copper import CopperView
 from .net_list import NetListPanel
 from . import render_pool
 from .connectivity import analyse as analyse_connectivity
+from .gerber_objects import parse_board, object_kind, object_rows, COPPER_TYPES
+from . import placement as placement_io
 from . import theme
 
 
@@ -211,8 +213,9 @@ class ThreeDWorker(QObject):
 # ──────────────────────────────────────────────
 
 class LayerRow(QWidget):
-    toggled       = pyqtSignal(str, bool)
-    color_changed = pyqtSignal(str, int, int, int)   # filename, r, g, b
+    toggled         = pyqtSignal(str, bool)
+    color_changed   = pyqtSignal(str, int, int, int)   # filename, r, g, b
+    opacity_changed = pyqtSignal(str, float)          # filename, 0…1
 
     def __init__(self, info: LayerInfo, parent=None):
         super().__init__(parent)
@@ -222,9 +225,13 @@ class LayerRow(QWidget):
         self.setObjectName("layerRow")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setToolTip(info.filename)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 3, 8, 3)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 3, 8, 4)
+        outer.setSpacing(0)
+        layout = QHBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
+        outer.addLayout(layout)
 
         # Clickable color swatch — opens QColorDialog
         self._swatch = QPushButton()
@@ -246,7 +253,40 @@ class LayerRow(QWidget):
         layout.addStretch()
         layout.addWidget(ext_lbl)
 
+        # opacity: slim slider under the name
+        op = QHBoxLayout()
+        op.setContentsMargins(22, 0, 0, 0)
+        op.setSpacing(6)
+        self._opacity = QSlider(Qt.Orientation.Horizontal)
+        self._opacity.setObjectName("opacity")
+        self._opacity.setRange(0, 100)
+        self._opacity.setValue(100)
+        self._opacity.setPageStep(10)
+        self._opacity.setFixedHeight(14)
+        self._opacity.setToolTip("Layer opacity (2D view and 3D Exploded view). "
+                                 "Double-click to reset to 100 %.")
+        self._opacity_lbl = QLabel("100%")
+        self._opacity_lbl.setObjectName("layerExt")
+        self._opacity_lbl.setFixedWidth(30)
+        self._opacity_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        op.addWidget(self._opacity, 1)
+        op.addWidget(self._opacity_lbl)
+        outer.addLayout(op)
+        self._opacity.valueChanged.connect(self._on_opacity)
+        self._opacity.installEventFilter(self)
+
         self._check.toggled.connect(lambda v: self.toggled.emit(info.filename, v))
+
+    def _on_opacity(self, v: int):
+        self._opacity_lbl.setText(f"{v}%")
+        self.opacity_changed.emit(self._info.filename, v / 100.0)
+
+    def eventFilter(self, obj, ev):
+        from PyQt6.QtCore import QEvent
+        if obj is self._opacity and ev.type() == QEvent.Type.MouseButtonDblClick:
+            self._opacity.setValue(100)
+            return True
+        return super().eventFilter(obj, ev)
 
     def _apply_swatch(self):
         self._swatch.setStyleSheet(
@@ -296,6 +336,20 @@ class MainWindow(QMainWindow):
         self._extract_dir: Optional[str] = None   # temp folder of the open archive
         self._project_path: Optional[str] = None
         self._shape = None                          # BoardShape | None
+        self._opacity: Dict[str, float] = {}        # filename → 0…1
+        self._xray = False
+        # Gerber objects with X2 attributes, parsed in the background
+        from concurrent.futures import ThreadPoolExecutor
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gerber-objects")
+        self._obj_future = None
+        self._placement_paths: List[str] = []
+        self._placement = None                      # placement.Placement | None
+        self._selection: Optional[dict] = None      # current 2D click selection
+        self._opacity_dirty: set = set()
+        self._opacity_timer = QTimer(self)
+        self._opacity_timer.setSingleShot(True)
+        self._opacity_timer.setInterval(120)
+        self._opacity_timer.timeout.connect(self._apply_opacity)
 
         # Render thread state
         self._r_thread: Optional[QThread] = None
@@ -337,6 +391,7 @@ class MainWindow(QMainWindow):
         self._viewer_cu = CopperView()
         self._viewer_2d.side_changed.connect(lambda _s: self._refresh_2d())
         self._viewer_2d.cursor_moved.connect(self._on_cursor)
+        self._viewer_2d.clicked.connect(self._on_2d_click)
         self._tabs.addTab(self._viewer_2d, "2D Board")
         self._tabs.addTab(self._viewer_3d, "3D View")
         self._tabs.addTab(self._viewer_cu, "Copper Nets")
@@ -350,6 +405,14 @@ class MainWindow(QMainWindow):
         self._inspector.open_requested.connect(self._open_dialog)
         self._inspector.close_requested.connect(self._close_project)
         self._inspector.rerender_requested.connect(self._rerender)
+        self._inspector.xray_changed.connect(self._set_xray)
+        self._inspector.parts_import_requested.connect(self._import_parts_dialog)
+        self._inspector.parts_clear_requested.connect(self._clear_parts)
+        self._inspector.parts_options_changed.connect(self._on_parts_options)
+        self._inspector.part_find_requested.connect(self._select_part)
+        self._inspector.selection_zoom_requested.connect(self._zoom_selection)
+        self._inspector.selection_clear_requested.connect(self._clear_selection)
+        self._inspector.set_parts_enabled(False)
 
         # ── left: layers (2D / 3D) or nets (Copper Nets) ──
         self._net_list = NetListPanel()
@@ -388,7 +451,9 @@ class MainWindow(QMainWindow):
             ("Ctrl+O", self._open_dialog),
             ("Ctrl+W", self._close_project),
             ("F",      self._fit_current),
-            ("Esc",    self._viewer_cu.clear_selection),
+            ("Esc",    self._on_escape),
+            ("X",      lambda: self._set_xray(not self._xray)),
+            ("P",      self._inspector.toggle_parts),
             ("Ctrl+3", lambda: self._tabs.setCurrentIndex(2)),
             ("R",      self._viewer_3d.reset_view),
             ("Ctrl+1", lambda: self._tabs.setCurrentIndex(0)),
@@ -466,9 +531,14 @@ class MainWindow(QMainWindow):
     def dropEvent(self, event: QDropEvent):
         for url in event.mimeData().urls():
             path = url.toLocalFile()
-            if os.path.isfile(path):
+            if not os.path.isfile(path):
+                continue
+            ext = os.path.splitext(path)[1].lower()
+            if self._rendered and ext in placement_io.PLACEMENT_EXTS:
+                self._import_parts(path)
+            else:
                 self._load_archive(path)
-                break
+            break
 
     # ── Load pipeline ──────────────────────────
 
@@ -496,6 +566,8 @@ class MainWindow(QMainWindow):
 
         self._layers = layers
         self._visible = {l.filename: True for l in layers}
+        self._obj_future = self._pool.submit(parse_board, list(layers))
+        self._placement_paths = placement_io.find_placement_files(extract_dir)
         self._build_layer_panel()
         self._project_path = path
         self._inspector.set_project(path)
@@ -535,6 +607,7 @@ class MainWindow(QMainWindow):
             row = LayerRow(info)
             row.toggled.connect(self._on_layer_toggled)
             row.color_changed.connect(self._on_layer_color_changed)
+            row.opacity_changed.connect(self._on_layer_opacity)
             self._layer_layout.addWidget(row)
             self._layer_rows.append(row)
 
@@ -603,6 +676,11 @@ class MainWindow(QMainWindow):
         self._board_size_mm = (w, h)
         self._shape = self._build_shape()
         self._inspector.set_board_info(self._board_info())
+        self._inspector.set_parts_enabled(True)
+        if self._placement is None:
+            self._load_parts(self._placement_paths, quiet=True)
+        else:
+            self._refresh_overlay()
         failed = sum(1 for l in self._layers if l.failed and l.layer_type != LayerType.DRILL)
         self._status.showMessage(
             f"Rendered {n} layers at {self._dpi} dpi"
@@ -755,6 +833,10 @@ class MainWindow(QMainWindow):
         self._viewer_3d.set_board_shape(self._shape)
         # Holes before images, so the first render already has them
         self._viewer_3d.set_vias(self._drill_holes or [], gmin_x, gmin_y)
+        self._viewer_3d.set_parts(self._placement.parts if self._placement else [],
+                                  gmin_x, gmin_y,
+                                  visible=self._inspector.parts_options()["show"],
+                                  render=False)
         self._viewer_3d.update_layer_images(layer_images, bsz, dict(self._visible))
 
         self._3d_dirty = False
@@ -838,21 +920,25 @@ class MainWindow(QMainWindow):
         gmin_x, gmax_x, gmin_y, gmax_y = get_global_bbox(self._rendered)
         img = composite_layers(
             self._rendered, self._visible, self._dpi,
+            background=(14, 16, 20) if self._xray else (30, 30, 30),
             color_overrides=self._layer_colors or None,
             bbox=(gmin_x, gmax_x, gmin_y, gmax_y),
             from_bottom=(side == "bottom"),
+            opacity=self._opacity or None,
+            xray=self._xray,
         )
         if self._drill_holes:
             img = draw_drill_holes(
                 img, self._drill_holes,
                 gmin_x, gmax_x, gmin_y, gmax_y,
-                self._dpi,
+                self._dpi, outline_only=self._xray,
             )
         if side == "bottom":
             # Seen from below: mirror left↔right
             img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         bsz = get_board_size_mm(self._rendered)
         self._viewer_2d.update_image(img, bsz)
+        self._refresh_overlay()
 
     # ── Layer panel events ─────────────────────
 
@@ -900,12 +986,337 @@ class MainWindow(QMainWindow):
         self._viewer_cu.clear()
         self._inspector.set_conn_result(None)
         self._net_list.set_result(None)
+        self._inspector.set_parts_enabled(False)
         for l in self._layers:
             l.rendered = False
             l.failed = False
         self._dpi = dpi or self._inspector.dpi()
         self._status.showMessage(f"Re-rendering at {self._dpi} dpi…")
         self._start_2d_render(self._layers)
+
+    # ── Opacity / X-ray ────────────────────────
+
+    def _on_layer_opacity(self, filename: str, value: float):
+        if value >= 0.999:
+            self._opacity.pop(filename, None)
+        else:
+            self._opacity[filename] = value
+        self._opacity_dirty.add(filename)
+        self._opacity_timer.start()          # redraw once the slider rests
+
+    def _apply_opacity(self):
+        self._refresh_2d()
+        for fn in self._opacity_dirty:
+            self._viewer_3d.set_layer_opacity(fn, self._opacity.get(fn, 1.0))
+        self._opacity_dirty.clear()
+
+    def _set_xray(self, on: bool):
+        if on == self._xray:
+            return
+        self._xray = on
+        self._inspector.set_xray(on)
+        self._refresh_2d()
+        self._status.showMessage("X-ray on: every layer shows through" if on else "X-ray off")
+
+    # ── Parts (pick-and-place) ─────────────────
+
+    def _objects(self):
+        """Parsed Gerber objects (waits for the background parse), or None."""
+        fut = self._obj_future
+        if fut is None:
+            return None
+        try:
+            return fut.result()
+        except Exception as e:
+            import logging
+            logging.warning("Gerber object parse failed: %s", e)
+            return None
+
+    def _import_parts_dialog(self):
+        if not self._rendered:
+            return
+        start = os.path.dirname(self._project_path) if self._project_path else os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import pick-and-place / centroid file", start,
+            "Placement files (*.csv *.txt *.pos *.mnt *.mnb *.xy *.tsv *.cpl *.pnp);;"
+            "All files (*.*)")
+        if path:
+            self._import_parts(path)
+
+    def _import_parts(self, path: str):
+        if not self._load_parts([path], quiet=False):
+            QMessageBox.warning(
+                self, "No parts found",
+                f"No part positions could be read from\n{os.path.basename(path)}.\n\n"
+                "Expected a pick-and-place / centroid file with a designator column "
+                "and X / Y columns (KiCad, Altium, EasyEDA / JLCPCB, Eagle …).")
+
+    def _load_parts(self, paths: List[str], quiet: bool) -> bool:
+        """Read placement files (or, with none, the Gerber X2 pads); True if
+        any part was found."""
+        if not self._rendered:
+            return False
+        objects = self._objects()
+        try:
+            pl = placement_io.load(paths, objects, get_global_bbox(self._rendered))
+        except Exception as e:
+            import logging
+            logging.exception("Placement import failed")
+            if not quiet:
+                QMessageBox.warning(self, "Import failed", str(e))
+            return False
+        if not pl.parts:
+            return False
+        if paths and pl.sources == ["Gerber X2 pad attributes"] and not quiet:
+            return False                      # the chosen file itself had no parts
+        self._placement = pl
+        self._inspector.set_parts(pl)
+        self._clear_selection()
+        self._refresh_overlay()
+        gmin_x, _, gmin_y, _ = get_global_bbox(self._rendered)
+        self._viewer_3d.set_parts(pl.parts, gmin_x, gmin_y)
+        self._status.showMessage(
+            f"Parts: {len(pl.parts)} from {', '.join(pl.sources)}"
+            + (f"  ·  {pl.alignment}" if pl.alignment else ""))
+        return True
+
+    def _clear_parts(self):
+        self._placement_paths = []
+        self._placement = None
+        # fall back to the Gerber pads, if they name their parts
+        if not self._load_parts([], quiet=True):
+            self._inspector.set_parts(None)
+            self._clear_selection()
+            self._refresh_overlay()
+            self._viewer_3d.set_parts([], 0.0, 0.0)
+
+    def _on_parts_options(self):
+        self._refresh_overlay()
+        self._viewer_3d.set_parts_visible(self._inspector.parts_options()["show"])
+
+    def _refresh_overlay(self):
+        size = self._viewer_2d.image_size()
+        if not self._rendered or size is None:
+            return
+        gmin_x, _, _, gmax_y = get_global_bbox(self._rendered)
+        side = self._viewer_2d.side()
+        self._viewer_2d.set_mapping(gmin_x, gmax_y, self._dpi / 25.4, size[0], side == "bottom")
+        opts = self._inspector.parts_options()
+        sel = self._selection or {}
+        parts = self._placement.parts if (self._placement and opts["show"]) else []
+        self._viewer_2d.set_parts(parts, side=side, labels=opts["labels"],
+                                  other_side=opts["other"], selected=sel.get("part", ""))
+        self._viewer_2d.set_highlight(sel.get("shapes", []))
+
+    # ── Click to inspect ───────────────────────
+
+    def _px_to_mm(self, px: float, py: float) -> Tuple[float, float]:
+        size = self._viewer_2d.image_size()
+        if self._viewer_2d.side() == "bottom":
+            px = size[0] - px
+        gmin_x, _, _, gmax_y = get_global_bbox(self._rendered)
+        ppm = self._dpi / 25.4
+        return gmin_x + px / ppm, gmax_y - py / ppm
+
+    @staticmethod
+    def _layer_label(info: LayerInfo) -> str:
+        if info.layer_type in (LayerType.INNER_COPPER, LayerType.INNER_PLANE):
+            return f"{info.layer_type.value} ({info.extension.lstrip('.').lower()})"
+        return info.layer_type.value
+
+    @staticmethod
+    def _obj_shapes(obj) -> list:
+        if obj.kind in ("track", "arc"):
+            return [("stroke", obj.pts, max(obj.width, 0.05))]
+        polys = obj.polygons()
+        return [("polys", polys)] if polys else []
+
+    def _on_2d_click(self, px: float, py: float):
+        if not self._rendered or self._viewer_2d.image_size() is None:
+            return
+        x, y = self._px_to_mm(px, py)
+        ppm = self._dpi / 25.4
+        tol = max(0.01, 3.0 / (max(self._viewer_2d.zoom_level(), 1e-6) * ppm))
+        side = self._viewer_2d.side()
+        objects = self._objects()
+
+        # objects on every visible layer, nearest the viewer first
+        order = LAYER_ORDER_FROM_BOTTOM if side == "bottom" else LAYER_ORDER
+        hits = []
+        if objects is not None:
+            infos = sorted((l for l in self._layers
+                            if l.layer_type != LayerType.DRILL
+                            and self._visible.get(l.filename, True)
+                            and self._opacity.get(l.filename, 1.0) > 0.0),
+                           key=lambda l: -order.get(l.layer_type, 0))
+            for info in infos:
+                lo = objects.layers.get(info.filename)
+                o = lo.hit(x, y, tol) if lo is not None else None
+                if o is not None:
+                    hits.append((info, o))
+
+        hole = None
+        for h in self._drill_holes:
+            d = ((h.x_mm - x) ** 2 + (h.y_mm - y) ** 2) ** 0.5
+            if d <= h.diameter_mm / 2 + tol and (hole is None or d < hole[1]):
+                hole = (h, d)
+        hole = hole[0] if hole else None
+
+        part = None
+        opts = self._inspector.parts_options()
+        if self._placement and opts["show"]:
+            cands = [p for p in self._placement.parts if p.contains(x, y)
+                     and (p.side == side or opts["other"])]
+            if cands:
+                part = min(cands, key=lambda p: (p.side != side, p.w * p.h))
+
+        primary = next(((i, o) for i, o in hits if i.layer_type in COPPER_TYPES), None)
+        # a part body wins over the copper pour under it
+        if primary and part and primary[1].kind == "region" and not primary[1].ref:
+            primary = None
+        if primary is None and not part:
+            primary = hits[0] if hits else None
+        if primary and primary[1].ref and self._placement:
+            part = self._placement.by_ref().get(primary[1].ref, part)
+
+        if primary is None and hole is None and part is None:
+            self._clear_selection()
+            return
+        self._selection = self._describe(primary, hits, hole, part, objects)
+        self._inspector.set_selection(self._selection)
+        self._refresh_overlay()
+
+    def _describe(self, primary, hits, hole, part, objects) -> dict:
+        sections, shapes = [], []
+        title, subtitle = "", ""
+        if primary is not None:
+            info, obj = primary
+            kind = object_kind(obj, info.layer_type)
+            title = kind + (f"  {obj.ref}·{obj.pin}" if obj.ref and obj.pin else
+                            (f"  {obj.ref}" if obj.ref else ""))
+            subtitle = f"{self._layer_label(info)}  ·  {info.filename}"
+            sections.append(("", object_rows(obj)))
+            shapes += self._obj_shapes(obj)
+        others = [(self._layer_label(i), self._short(i, o)) for i, o in hits
+                  if primary is None or o is not primary[1]]
+        if others:
+            sections.append(("Also here", others))
+        if hole is not None:
+            kind = "Plated hole" if hole.plated else "Non-plated hole"
+            rows = [("Drill", f"Ø{hole.diameter_mm:.3f} mm  ({kind.lower()})"),
+                    ("Centre", f"X {hole.x_mm:.3f}  Y {hole.y_mm:.3f}")]
+            if hole.layer_from and hole.layer_to:
+                rows.append(("Span", f"{hole.layer_from} → {hole.layer_to}"))
+            sections.append(("Hole", rows))
+            if primary is None:
+                title, subtitle = f"{kind} Ø{hole.diameter_mm:.2f}", "Drill"
+            import math
+            r = hole.diameter_mm / 2
+            shapes.append(("polys", [[(hole.x_mm + r * math.cos(a * math.pi / 16),
+                                       hole.y_mm + r * math.sin(a * math.pi / 16))
+                                      for a in range(32)]]))
+        part_ref = ""
+        if part is not None:
+            part_ref = part.ref
+            sections.append(("Part " + part.ref, self._part_rows(part, objects)))
+            if primary is None and hole is None:
+                title = part.ref + (f"  {part.value}" if part.value else "")
+                subtitle = f"Part on the {part.side} side"
+        x0 = y0 = float("inf")
+        x1 = y1 = float("-inf")
+        for sh in shapes:
+            pts = [q for poly in sh[1] for q in poly] if sh[0] == "polys" else sh[1]
+            for px, py in pts:
+                x0, y0, x1, y1 = min(x0, px), min(y0, py), max(x1, px), max(y1, py)
+        if part is not None and not shapes:
+            for px, py in part.polygon():
+                x0, y0, x1, y1 = min(x0, px), min(y0, py), max(x1, px), max(y1, py)
+        return {"title": title, "subtitle": subtitle, "sections": sections,
+                "shapes": shapes, "part": part_ref,
+                "bbox": (x0, y0, x1, y1) if x0 < x1 or y0 < y1 else None}
+
+    @staticmethod
+    def _short(info: LayerInfo, obj) -> str:
+        kind = object_kind(obj, info.layer_type)
+        if obj.kind == "flash" and obj.ap is not None:
+            extra = f"{obj.ap.w:.2f}×{obj.ap.h:.2f}" if obj.ap.kind != "C" else f"Ø{obj.ap.w:.2f}"
+        elif obj.kind in ("track", "arc"):
+            extra = f"w {obj.width:.2f}"
+        else:
+            extra = ""
+        return "  ".join(t for t in (kind, extra, obj.net) if t)
+
+    @staticmethod
+    def _part_rows(part, objects) -> list:
+        rows = []
+        if part.value:
+            rows.append(("Value", part.value))
+        if part.package:
+            rows.append(("Package", part.package))
+        rows.append(("Side", part.side.capitalize()))
+        rows.append(("Rotation", f"{part.rot:g}°"))
+        rows.append(("Position", f"X {part.x:.3f}  Y {part.y:.3f}"))
+        pins = (objects.pins.get(part.ref) if objects is not None else None) or {}
+        if pins:
+            def key(p):
+                import re
+                m = re.match(r"([A-Za-z]*)(\d*)", p)
+                return (m.group(1), int(m.group(2)) if m.group(2) else 0, p)
+            names = sorted(pins, key=key)
+            lines = [f"{p:>3}  {pins[p][0] or '—'}" for p in names[:24]]
+            if len(names) > 24:
+                lines.append(f"… and {len(names) - 24} more")
+            rows.append((f"Pins ({len(names)})", "\n".join(lines)))
+        return rows
+
+    def _select_part(self, ref: str):
+        if not self._placement:
+            return
+        part = self._placement.by_ref().get(ref)
+        if part is None:
+            low = ref.lower()
+            part = next((p for p in self._placement.parts if p.ref.lower() == low), None)
+        if part is None:
+            self._status.showMessage(f"No part called {ref}")
+            return
+        self._tabs.setCurrentIndex(0)
+        if self._viewer_2d.side() != part.side:
+            self._viewer_2d.set_side(part.side)
+        objects = self._objects()
+        shapes = []
+        own_side = LayerType.BOT_COPPER if part.side == "bottom" else LayerType.TOP_COPPER
+        for info, o in (objects.pads.get(part.ref, []) if objects is not None else []):
+            if info.layer_type == own_side:
+                shapes += self._obj_shapes(o)
+        sel = self._describe(None, [], None, part, objects)
+        sel["shapes"] = shapes
+        x0 = min(px for px, _ in part.polygon())
+        x1 = max(px for px, _ in part.polygon())
+        y0 = min(py for _, py in part.polygon())
+        y1 = max(py for _, py in part.polygon())
+        sel["bbox"] = (x0, y0, x1, y1)
+        self._selection = sel
+        self._inspector.set_selection(sel)
+        self._refresh_overlay()
+        self._zoom_selection()
+
+    def _zoom_selection(self):
+        sel = self._selection
+        if sel and sel.get("bbox"):
+            self._viewer_2d.zoom_to_mm(*sel["bbox"])
+
+    def _clear_selection(self):
+        had = self._selection is not None
+        self._selection = None
+        self._inspector.set_selection(None)
+        if had:
+            self._refresh_overlay()
+
+    def _on_escape(self):
+        if self._tabs.currentIndex() == 2:
+            self._viewer_cu.clear_selection()
+        else:
+            self._clear_selection()
 
     # ── Cleanup ────────────────────────────────
 
@@ -953,6 +1364,17 @@ class MainWindow(QMainWindow):
         self._3d_dirty = False
         self._shape = None
         self._project_path = None
+        self._opacity.clear()
+        self._opacity_dirty.clear()
+        if self._obj_future is not None:
+            self._obj_future.cancel()
+        self._obj_future = None
+        self._placement_paths = []
+        self._placement = None
+        self._selection = None
+        self._inspector.set_parts(None)
+        self._inspector.set_parts_enabled(False)
+        self._inspector.set_selection(None)
         self._inspector.set_project(None)
         self._inspector.set_board_info(None)
         self._inspector.set_cursor_mm(None)
@@ -978,4 +1400,5 @@ class MainWindow(QMainWindow):
             thread.wait(15000)   # don't destroy a running QThread on exit
         cleanup_extraction(self._extract_dir)
         self._extract_dir = None
+        self._pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
